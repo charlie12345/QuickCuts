@@ -2,6 +2,20 @@
 
 QuickCuts turns a long video into vertical 9:16 shorts with animated burned-in captions. Drop in a video, pick a caption style, a short length (30s, 60s, or 90s), and how many shorts you want. A local FastAPI backend transcribes the audio with Whisper, picks moments, tracks the active speaker for smart reframing, cuts and captions the clips with FFmpeg, and serves the rendered MP4s to the front end.
 
+## Screenshots
+
+**Import** — drop a video, pick a caption style, short length, and count, and preview captions live.
+
+![QuickCuts Import screen](docs/screenshots/import.png)
+
+**Results** — review the 9:16 theater player and short queue using the built-in synthetic demo clip.
+
+![QuickCuts Results screen](docs/screenshots/results.png)
+
+**Engines** — inspect optional local components, download sizes, and upstream licenses.
+
+![QuickCuts Engines drawer](docs/screenshots/engines.png)
+
 ## Quick start
 
 ### One-command launcher

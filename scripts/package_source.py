@@ -41,6 +41,9 @@ ALLOWED_FILES = {
 ALLOWED_EXACT_FILES = {
     "public/quickcuts-icon.svg",
     "public/demo/demo-short.mp4",
+    "docs/screenshots/import.png",
+    "docs/screenshots/results.png",
+    "docs/screenshots/engines.png",
 }
 
 # Directory prefix -> allowed file suffixes.  Only these directories are
