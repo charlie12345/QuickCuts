@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "quickcuts-backend"
+version = "0.1.0"
+description = "Local backend for QuickCuts smart reframe and clipping pipeline"
+license = { text = "AGPL-3.0-only" }
+requires-python = ">=3.12,<3.13"
+classifiers = [
+    "License :: OSI Approved :: GNU Affero General Public License v3",
+]
+dependencies = [
+    "fastapi",
+    "uvicorn",
+    "python-multipart",
+    "numpy",
+    "pillow>=13.0.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest",
+    "httpx",
+    "faster-whisper",
+    "opencv-python-headless<5",
+    "fonttools>=4.69.1",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.setuptools.packages.find]
+include = ["clipforge_backend*"]
+
+[tool.setuptools.package-data]
+clipforge_backend = ["gpu_runtime_manifest.txt", "cpu_runtime_manifest.txt", "assets/*.ttf"]

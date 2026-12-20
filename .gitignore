@@ -1,0 +1,13 @@
+node_modules
+dist
+dist-ssr
+*.local
+.DS_Store
+*.tsbuildinfo
+.vite
+coverage
+.pytest_cache/
+__pycache__/
+*.pyc
+.env
+.env.*

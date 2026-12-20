@@ -1,0 +1,126 @@
+.recent-panel {
+  padding: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.recent-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 12px;
+}
+
+.recent-card {
+  position: relative;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--card);
+  transition: border-color 140ms ease, transform 140ms ease;
+}
+
+.recent-card:hover {
+  border-color: var(--lime);
+  transform: translateY(-1px);
+}
+
+.recent-card-open {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 40px 12px 12px;
+  border: none;
+  background: transparent;
+  text-align: left;
+  border-radius: var(--radius-md);
+}
+
+.recent-thumbs {
+  display: flex;
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.recent-thumb {
+  position: relative;
+  width: 34px;
+  height: 58px;
+  border-radius: 6px;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.recent-thumb-text {
+  position: absolute;
+  left: 3px;
+  right: 3px;
+  bottom: 4px;
+  font-size: 5.5px;
+  line-height: 1.15;
+  font-weight: 800;
+  color: #fff;
+  text-transform: uppercase;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.8);
+}
+
+.recent-meta {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.recent-name {
+  font-size: 13.5px;
+  font-weight: 700;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.recent-sub {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.recent-first {
+  font-size: 11.5px;
+  color: var(--faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.recent-open-icon {
+  color: var(--faint);
+  flex-shrink: 0;
+}
+
+.recent-card:hover .recent-open-icon {
+  color: var(--lime);
+}
+
+.recent-delete {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .recent-card {
+    transition: none;
+  }
+
+  .recent-card:hover {
+    transform: none;
+  }
+}

@@ -1,0 +1,748 @@
+"""Job store, worker lifecycle, persistence, and per-job file management."""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+import shutil
+import threading
+import time
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import BinaryIO
+
+from .config import Settings
+from .errors import CancelledError
+
+
+@dataclass
+class _JobState:
+    id: str
+    work_dir: Path
+    source_path: Path
+    payload: dict
+    source_name: str = "upload.mp4"
+    created_at: float = field(default_factory=time.time)
+    status: str = "queued"
+    percent: int = 0
+    stage_index: int = 0
+    found_count: int = 0
+    eta_sec: int = 0
+    detail: dict = field(default_factory=dict)
+    hidden_when_empty: bool = False
+    error: str | None = None
+    shorts: list[dict] = field(default_factory=list)
+    cancel_event: threading.Event = field(default_factory=threading.Event)
+    render_lock: threading.Lock = field(default_factory=threading.Lock)
+    thread: threading.Thread | None = None
+    started_at: float = field(default_factory=time.monotonic)
+
+
+MAX_CONCURRENT_JOBS = 2
+_SLOT_POLL_SEC = 0.05
+_CANCEL_JOIN_TIMEOUT = 5.0
+_JOB_META_FILE = "job.json"
+_OWNER_MARKER_FILE = ".quickcuts-owner.json"
+_OWNER_SCHEMA_VERSION = 1
+
+_EXT_RE = re.compile(r"^\.[A-Za-z0-9]{1,8}$")
+
+
+def _safe_ext(filename: str) -> str:
+    ext = Path(filename or "").suffix
+    if _EXT_RE.match(ext):
+        return ext.lower()
+    return ".mp4"
+
+
+def _iso_time(epoch: float) -> str:
+    return datetime.fromtimestamp(epoch, tz=timezone.utc).isoformat()
+
+
+def _is_within(path: Path, root: Path) -> bool:
+    try:
+        path.resolve().relative_to(root.resolve())
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _safe_child(root: Path, name: str) -> Path | None:
+    """Return a direct child of root, rejecting traversal and symlinks."""
+    if not name or Path(name).name != name or name in (".", ".."):
+        return None
+    candidate = root / name
+    try:
+        if candidate.is_symlink() or not _is_within(candidate, root):
+            return None
+    except OSError:
+        return None
+    return candidate
+
+
+def _write_owner_marker(work_dir: Path, job_id: str) -> None:
+    marker = work_dir / _OWNER_MARKER_FILE
+    tmp = work_dir / f"{_OWNER_MARKER_FILE}.tmp"
+    tmp.write_text(
+        json.dumps({"schema": _OWNER_SCHEMA_VERSION, "jobId": job_id}),
+        encoding="utf-8",
+    )
+    tmp.replace(marker)
+
+
+def _read_owner_marker(work_dir: Path) -> dict | None:
+    marker = work_dir / _OWNER_MARKER_FILE
+    try:
+        if marker.is_symlink() or not marker.is_file():
+            return None
+        data = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    if data.get("schema") != _OWNER_SCHEMA_VERSION:
+        return None
+    if data.get("jobId") != work_dir.name:
+        return None
+    return data
+
+
+class JobStore:
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self._lock = threading.RLock()
+        self._jobs: dict[str, _JobState] = {}
+        self._semaphore = threading.Semaphore(MAX_CONCURRENT_JOBS)
+
+    # ------------------------------------------------------------- persistence
+    def _meta_path(self, work_dir: Path) -> Path:
+        return work_dir / _JOB_META_FILE
+
+    def _persist(self, state: _JobState) -> None:
+        """Write job metadata atomically so completed jobs survive restarts."""
+        meta = {
+            "id": state.id,
+            "sourceName": state.source_name,
+            "createdAt": state.created_at,
+            "status": state.status,
+            "progress": {
+                "percent": state.percent,
+                "stageIndex": state.stage_index,
+                "foundCount": state.found_count,
+                "etaSec": state.eta_sec,
+                "detail": dict(state.detail),
+            },
+            "settings": dict(state.payload),
+            "shorts": [
+                {
+                    **{k: v for k, v in short.items() if k != "path"},
+                    "file": Path(short["path"]).name,
+                }
+                for short in state.shorts
+            ],
+            "error": state.error,
+        }
+        path = self._meta_path(state.work_dir)
+        tmp = path.with_suffix(".json.tmp")
+        try:
+            tmp.write_text(json.dumps(meta), encoding="utf-8")
+            tmp.replace(path)
+        except OSError:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _load_job_dir(self, work_dir: Path) -> _JobState | None:
+        root = Path(self.settings.work_dir)
+        if work_dir.is_symlink() or not _is_within(work_dir, root):
+            return None
+        meta_path = self._meta_path(work_dir)
+        if meta_path.is_symlink():
+            return None
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(meta, dict) or meta.get("status") != "done":
+            return None
+        job_id = meta.get("id")
+        if not isinstance(job_id, str) or job_id != work_dir.name:
+            return None
+        shorts: list[dict] = []
+        for raw in meta.get("shorts") or []:
+            if not isinstance(raw, dict):
+                continue
+            file_name = raw.get("file")
+            if not isinstance(file_name, str):
+                continue
+            short_path = _safe_child(work_dir, file_name)
+            if short_path is None or not short_path.is_file():
+                continue
+            short = {k: v for k, v in raw.items() if k != "file"}
+            short["path"] = short_path
+            short["deleted"] = bool(short.get("deleted", False))
+            shorts.append(short)
+        progress = meta.get("progress") if isinstance(meta.get("progress"), dict) else {}
+        created_at = meta.get("createdAt")
+        if not isinstance(created_at, (int, float)):
+            try:
+                created_at = work_dir.stat().st_mtime
+            except OSError:
+                created_at = time.time()
+        source_name = meta.get("sourceName")
+        if not isinstance(source_name, str) or not source_name:
+            source_name = "upload.mp4"
+        payload = meta.get("settings") if isinstance(meta.get("settings"), dict) else {}
+        source_candidates = [
+            candidate
+            for candidate in sorted(work_dir.glob("source.*"))
+            if not candidate.is_symlink() and candidate.is_file()
+        ]
+        source_path = source_candidates[0] if source_candidates else work_dir / "source.mp4"
+        return _JobState(
+            id=job_id,
+            work_dir=work_dir,
+            source_path=source_path,
+            payload=dict(payload),
+            source_name=source_name,
+            created_at=float(created_at),
+            status="done",
+            percent=100,
+            stage_index=5,
+            found_count=int(progress.get("foundCount") or len(shorts)),
+            eta_sec=0,
+            shorts=shorts,
+            hidden_when_empty=bool(shorts) and all(s.get("deleted") for s in shorts),
+        )
+
+    # ------------------------------------------------------------------ setup
+    def _remove_owned_dir(self, path: Path) -> None:
+        root = Path(self.settings.work_dir)
+        if path.is_symlink() or not _is_within(path, root):
+            return
+        shutil.rmtree(path, ignore_errors=True)
+
+    def cleanup_stale(self) -> None:
+        """Load completed jobs and remove only verified app-owned leftovers.
+
+        Unrelated files, symlinks, malformed jobs, and legacy directories are
+        always preserved so a misconfigured work directory cannot destroy user
+        data.  Only directories carrying a valid QuickCuts ownership marker
+        and no recoverable job metadata are removed.
+        """
+        work_dir = Path(self.settings.work_dir)
+        if not work_dir.is_dir() or work_dir.is_symlink():
+            return
+        for child in list(work_dir.iterdir()):
+            try:
+                if child.is_symlink() or not child.is_dir():
+                    # Never delete arbitrary files or follow symlinks.
+                    continue
+                if not _is_within(child, work_dir):
+                    continue
+                with self._lock:
+                    active = child.name in self._jobs
+                if active:
+                    continue
+                owned = _read_owner_marker(child) is not None
+                state = self._load_job_dir(child)
+                if state is not None:
+                    # Keep source uploads so captions can be re-rendered later.
+                    # Drop intermediate audio left by older versions.
+                    for leftover in child.glob("*.wav"):
+                        if leftover.is_file() and not leftover.is_symlink():
+                            leftover.unlink(missing_ok=True)
+                    with self._lock:
+                        self._jobs[state.id] = state
+                    continue
+                if not owned:
+                    # Legacy or unrelated directory: preserve for recovery.
+                    continue
+                meta_path = self._meta_path(child)
+                if meta_path.exists() or meta_path.is_symlink():
+                    # Malformed or non-done metadata: preserve for recovery.
+                    continue
+                # Marker-verified incomplete upload with no metadata at all.
+                self._remove_owned_dir(child)
+            except OSError:
+                pass
+
+    def create_job(
+        self, upload: BinaryIO, filename: str, settings_payload: dict
+    ) -> str:
+        job_id = uuid.uuid4().hex[:12]
+        root = Path(self.settings.work_dir)
+        work_dir = root / job_id
+        if work_dir.is_symlink() or not _is_within(work_dir, root):
+            raise OSError("Invalid job directory")
+        work_dir.mkdir(parents=True, exist_ok=False)
+        source_path = work_dir / f"source{_safe_ext(filename)}"
+        try:
+            _write_owner_marker(work_dir, job_id)
+            with source_path.open("wb") as out:
+                shutil.copyfileobj(upload, out)
+        except Exception:
+            self._remove_owned_dir(work_dir)
+            raise
+
+        state = _JobState(
+            id=job_id,
+            work_dir=work_dir,
+            source_path=source_path,
+            payload=dict(settings_payload or {}),
+            source_name=filename or "upload.mp4",
+        )
+        with self._lock:
+            self._jobs[job_id] = state
+            self._persist(state)
+
+        thread = threading.Thread(
+            target=self._run_job,
+            args=(state,),
+            name=f"quickcuts-job-{job_id}",
+            daemon=True,
+        )
+        state.thread = thread
+        thread.start()
+        return job_id
+
+    def _run_job(self, state: _JobState) -> None:
+        from . import pipeline
+
+        # Wait for a concurrency slot while remaining cancellable. The status
+        # stays "queued" until the slot is actually acquired.
+        acquired = False
+        while not state.cancel_event.is_set():
+            if self._semaphore.acquire(timeout=_SLOT_POLL_SEC):
+                acquired = True
+                break
+        if not acquired or state.cancel_event.is_set():
+            if acquired:
+                self._semaphore.release()
+            with self._lock:
+                state.status = "cancelled"
+                state.error = None
+            return
+
+        try:
+            with self._lock:
+                if state.cancel_event.is_set():
+                    state.status = "cancelled"
+                    state.error = None
+                    return
+                state.status = "running"
+                state.started_at = time.monotonic()
+
+            try:
+                pipeline.run_pipeline(
+                    state.id,
+                    state.source_path,
+                    state.payload,
+                    state.work_dir,
+                    self.settings,
+                    self,
+                    state.cancel_event,
+                )
+            except CancelledError:
+                with self._lock:
+                    state.status = "cancelled"
+                    state.error = None
+            except Exception as exc:  # noqa: BLE001 - report any pipeline failure
+                with self._lock:
+                    if state.cancel_event.is_set():
+                        state.status = "cancelled"
+                        state.error = None
+                    else:
+                        state.status = "error"
+                        state.error = str(exc) or exc.__class__.__name__
+            else:
+                with self._lock:
+                    if state.cancel_event.is_set():
+                        state.status = "cancelled"
+                        state.error = None
+                    else:
+                        state.status = "done"
+                        state.percent = 100
+                        state.stage_index = 5
+                        state.eta_sec = 0
+                        self._persist(state)
+                for leftover in state.work_dir.glob("*.wav"):
+                    try:
+                        leftover.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            if state.status in ("error", "cancelled"):
+                with self._lock:
+                    self._persist(state)
+        finally:
+            if state.cancel_event.is_set():
+                self._remove_owned_dir(state.work_dir)
+            self._semaphore.release()
+
+    # ------------------------------------------------------- pipeline updates
+    def update_progress(
+        self,
+        job_id: str,
+        *,
+        percent: float,
+        stage_index: int,
+        found_count: int | None = None,
+        detail: dict | None = None,
+    ) -> None:
+        with self._lock:
+            state = self._jobs.get(job_id)
+            if state is None:
+                return
+            pct = int(max(0, min(100, round(percent))))
+            state.percent = pct
+            state.stage_index = int(stage_index)
+            if found_count is not None:
+                state.found_count = int(found_count)
+            if detail is not None:
+                state.detail.update(detail)
+            if pct >= 100:
+                state.eta_sec = 0
+            elif pct > 0:
+                elapsed = max(0.0, time.monotonic() - state.started_at)
+                remaining = elapsed * (100.0 - pct) / pct
+                state.eta_sec = max(0, int(math.ceil(remaining)))
+            else:
+                state.eta_sec = 0
+
+    def set_shorts(self, job_id: str, shorts: list[dict]) -> None:
+        with self._lock:
+            state = self._jobs.get(job_id)
+            if state is None:
+                return
+            state.shorts = [dict(short) for short in shorts]
+            self._persist(state)
+
+    # ------------------------------------------------------------- public API
+    def _public_short(self, job_id: str, short: dict) -> dict:
+        return {
+            "id": short["id"],
+            "title": short["title"],
+            "hookScore": short["hookScore"],
+            "durationSec": short["durationSec"],
+            "startAtSec": short["startAtSec"],
+            "captionLines": [dict(line) for line in short["captionLines"]],
+            "gradient": short["gradient"],
+            "fileName": short["fileName"],
+            "videoUrl": f"/api/jobs/{job_id}/shorts/{short['id']}/file",
+            "downloadUrl": f"/api/jobs/{job_id}/shorts/{short['id']}/download",
+            "captionsBaked": bool(short.get("captionsBaked", True)),
+            "captionOffsetX": float(short.get("captionOffsetX", 0.0)),
+            "captionOffsetY": float(short.get("captionOffsetY", 0.0)),
+            "captionScale": float(short.get("captionScale", 1.0)),
+            "encoder": short.get("encoder"),
+            "encoderDevice": short.get("encoderDevice"),
+            "encoderFallback": short.get("encoderFallback"),
+        }
+
+    def _public_job(self, state: _JobState) -> dict:
+        result: dict = {
+            "id": state.id,
+            "sourceName": state.source_name,
+            "createdAt": _iso_time(state.created_at),
+            "settings": dict(state.payload),
+            "status": state.status,
+            "progress": {
+                "percent": state.percent,
+                "stageIndex": state.stage_index,
+                "foundCount": state.found_count,
+                "etaSec": state.eta_sec,
+                "detail": dict(state.detail),
+            },
+            "shorts": [
+                self._public_short(state.id, short)
+                for short in state.shorts
+                if not short.get("deleted")
+            ],
+        }
+        if state.error is not None:
+            result["error"] = state.error
+        return result
+
+    def get_job(self, job_id: str) -> dict | None:
+        with self._lock:
+            state = self._jobs.get(job_id)
+            if state is None:
+                return None
+            if (
+                state.hidden_when_empty
+                and state.status == "done"
+                and not any(not short.get("deleted") for short in state.shorts)
+            ):
+                return None
+            return self._public_job(state)
+
+    def list_jobs(self) -> list[dict]:
+        with self._lock:
+            done = [
+                state
+                for state in self._jobs.values()
+                if state.status == "done"
+                and any(not short.get("deleted") for short in state.shorts)
+            ]
+            done.sort(key=lambda state: state.created_at, reverse=True)
+            return [self._public_job(state) for state in done]
+
+    def cancel_job(self, job_id: str) -> bool:
+        with self._lock:
+            state = self._jobs.get(job_id)
+            if state is None:
+                return False
+            thread = state.thread
+            running = state.status in ("queued", "running")
+            if running:
+                state.cancel_event.set()
+                state.status = "cancelled"
+                state.error = None
+        if running and thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=_CANCEL_JOIN_TIMEOUT)
+        if running and (thread is None or not thread.is_alive()):
+            self._remove_owned_dir(state.work_dir)
+        return True
+
+    def delete_short(self, job_id: str, short_id: str) -> bool:
+        with self._lock:
+            state = self._jobs.get(job_id)
+            if state is None:
+                return False
+            for short in state.shorts:
+                if short["id"] == short_id and not short.get("deleted"):
+                    short["deleted"] = True
+                    self._persist(state)
+                    return True
+            return False
+
+    def restore_short(self, job_id: str, short_id: str) -> dict | None:
+        with self._lock:
+            state = self._jobs.get(job_id)
+            if state is None:
+                return None
+            for short in state.shorts:
+                if short["id"] == short_id:
+                    if short.get("deleted"):
+                        short["deleted"] = False
+                        self._persist(state)
+                    return self._public_short(job_id, short)
+            return None
+
+    def delete_job(self, job_id: str) -> bool:
+        with self._lock:
+            state = self._jobs.get(job_id)
+            if state is None:
+                return False
+            thread = state.thread
+            running = state.status in ("queued", "running")
+            if running:
+                state.cancel_event.set()
+                state.status = "cancelled"
+                state.error = None
+        if running and thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=_CANCEL_JOIN_TIMEOUT)
+        if not running or thread is None or not thread.is_alive():
+            self._remove_owned_dir(state.work_dir)
+        with self._lock:
+            self._jobs.pop(job_id, None)
+        return True
+
+    def update_caption_style(
+        self,
+        job_id: str,
+        short_id: str,
+        *,
+        offset_x: float,
+        offset_y: float,
+        scale: float,
+    ) -> dict:
+        """Save a new caption position/size for one short.
+
+        New jobs keep captions as a separate layer, so this only updates the
+        render plan and metadata.  Legacy jobs with captions already baked into
+        their MP4 keep the old re-render behaviour.
+        """
+        from . import caption_render, render
+
+        with self._lock:
+            state = self._jobs.get(job_id)
+            if state is None:
+                raise KeyError(job_id)
+            short = next(
+                (
+                    item
+                    for item in state.shorts
+                    if item["id"] == short_id and not item.get("deleted")
+                ),
+                None,
+            )
+            if short is None:
+                raise KeyError(short_id)
+            source_path = Path(state.source_path)
+            if not source_path.is_file():
+                raise FileNotFoundError("Source video is no longer available")
+            plan_path = state.work_dir / f"{short_id}.render.json"
+            if not plan_path.is_file():
+                raise FileNotFoundError("Render plan is not available")
+            out_path = Path(short["path"])
+            work_dir = state.work_dir
+            render_lock = state.render_lock
+            captions_baked = bool(short.get("captionsBaked", True))
+
+        if not captions_baked:
+            with render_lock:
+                plan = render.load_render_plan(plan_path)
+                plan["captionOffsetX"] = float(offset_x)
+                plan["captionOffsetY"] = float(offset_y)
+                plan["captionScale"] = float(scale)
+                render.save_render_plan(plan_path, plan)
+        else:
+            with render_lock:
+                plan = render.load_render_plan(plan_path)
+                cues = render.plan_cues(plan)
+                style_id = str(plan.get("styleId", "bold-pop"))
+                renderer = caption_render.CaptionRenderer(
+                    cues,
+                    style_id,
+                    width=render.OUTPUT_WIDTH,
+                    height=render.OUTPUT_HEIGHT,
+                    offset_x=offset_x,
+                    offset_y=offset_y,
+                    font_scale=scale,
+                )
+                temp_out = out_path.with_name(f"{out_path.stem}.rerender{out_path.suffix}")
+                ass_path = work_dir / f"{short_id}.ass"
+                render.render_short(
+                    source_path,
+                    temp_out,
+                    float(plan.get("start", 0.0)),
+                    float(plan.get("end", 0.0)),
+                    render.plan_video_info(plan),
+                    render.plan_trajectory(plan),
+                    ass_path,
+                    self.settings,
+                    layout_trajectory=render.plan_layout_trajectory(plan),
+                    caption_renderer=renderer,
+                )
+                temp_out.replace(out_path)
+                plan["captionOffsetX"] = float(offset_x)
+                plan["captionOffsetY"] = float(offset_y)
+                plan["captionScale"] = float(scale)
+                render.save_render_plan(plan_path, plan)
+
+        with self._lock:
+            state = self._jobs.get(job_id)
+            if state is None:
+                raise KeyError(job_id)
+            short = next(
+                (item for item in state.shorts if item["id"] == short_id), None
+            )
+            if short is None:
+                raise KeyError(short_id)
+            short["captionOffsetX"] = float(offset_x)
+            short["captionOffsetY"] = float(offset_y)
+            short["captionScale"] = float(scale)
+            self._persist(state)
+            return self._public_short(job_id, short)
+
+    def download_short(self, job_id: str, short_id: str) -> tuple[Path, str]:
+        """Return a downloadable MP4, baking captions on demand for new jobs."""
+        import hashlib
+
+        from . import caption_render, render
+
+        with self._lock:
+            state = self._jobs.get(job_id)
+            if state is None:
+                raise KeyError(job_id)
+            short = next(
+                (item for item in state.shorts if item["id"] == short_id), None
+            )
+            if short is None:
+                raise KeyError(short_id)
+            out_path = Path(short["path"])
+            file_name = str(short["fileName"])
+            if bool(short.get("captionsBaked", True)):
+                if not out_path.is_file():
+                    raise FileNotFoundError("Short file not found")
+                return out_path, file_name
+            source_path = Path(state.source_path)
+            if not source_path.is_file():
+                raise FileNotFoundError("Source video is no longer available")
+            plan_path = state.work_dir / f"{short_id}.render.json"
+            if not plan_path.is_file():
+                raise FileNotFoundError("Render plan is not available")
+            work_dir = state.work_dir
+            render_lock = state.render_lock
+
+        with render_lock:
+            plan = render.load_render_plan(plan_path)
+            style_id = str(plan.get("styleId", "bold-pop"))
+            offset_x = float(plan.get("captionOffsetX", 0.0))
+            offset_y = float(plan.get("captionOffsetY", 0.0))
+            scale = float(plan.get("captionScale", 1.0))
+            key = hashlib.sha1(
+                json.dumps(
+                    {
+                        "styleId": style_id,
+                        "offsetX": offset_x,
+                        "offsetY": offset_y,
+                        "scale": scale,
+                        "start": plan.get("start"),
+                        "end": plan.get("end"),
+                    },
+                    sort_keys=True,
+                ).encode("utf-8")
+            ).hexdigest()[:12]
+            cache_path = work_dir / f"{short_id}.download-{key}.mp4"
+            if not cache_path.is_file():
+                cues = render.plan_cues(plan)
+                renderer = caption_render.CaptionRenderer(
+                    cues,
+                    style_id,
+                    width=render.OUTPUT_WIDTH,
+                    height=render.OUTPUT_HEIGHT,
+                    offset_x=offset_x,
+                    offset_y=offset_y,
+                    font_scale=scale,
+                )
+                temp_out = cache_path.with_name(
+                    f"{cache_path.stem}.tmp{cache_path.suffix}"
+                )
+                ass_path = work_dir / f"{short_id}.ass"
+                render.render_short(
+                    source_path,
+                    temp_out,
+                    float(plan.get("start", 0.0)),
+                    float(plan.get("end", 0.0)),
+                    render.plan_video_info(plan),
+                    render.plan_trajectory(plan),
+                    ass_path,
+                    self.settings,
+                    layout_trajectory=render.plan_layout_trajectory(plan),
+                    caption_renderer=renderer,
+                )
+                temp_out.replace(cache_path)
+                for old in work_dir.glob(f"{short_id}.download-*.mp4"):
+                    if old != cache_path:
+                        try:
+                            old.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+            return cache_path, file_name
+
+    def short_file(self, job_id: str, short_id: str) -> Path | None:
+        with self._lock:
+            state = self._jobs.get(job_id)
+            if state is None:
+                return None
+            for short in state.shorts:
+                if short["id"] == short_id:
+                    path = Path(short["path"])
+                    return path if path.is_file() else None
+            return None

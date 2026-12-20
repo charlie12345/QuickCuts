@@ -1,0 +1,884 @@
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import threading
+import time
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from clipforge_backend import faces, render, speakers, transcribe
+from clipforge_backend.config import Settings
+from clipforge_backend.errors import CancelledError
+from clipforge_backend.faces import FaceDetection
+from clipforge_backend.main import create_app
+from clipforge_backend.transcribe import Segment, Word
+
+
+def _ffmpeg() -> str:
+    binary = shutil.which("ffmpeg")
+    if not binary:
+        pytest.skip("ffmpeg not available")
+    return binary
+
+
+def _ffprobe() -> str:
+    binary = shutil.which("ffprobe")
+    if not binary:
+        pytest.skip("ffprobe not available")
+    return binary
+
+
+@pytest.fixture
+def real_settings(tmp_path: Path) -> Settings:
+    s = Settings(
+        work_dir=tmp_path / "work",
+        model_cache_dir=tmp_path / "models",
+        ffmpeg_bin=_ffmpeg(),
+        ffprobe_bin=_ffprobe(),
+    )
+    s.ensure_dirs()
+    return s
+
+
+def _make_video(path: Path, settings: Settings, duration: int) -> Path:
+    cmd = [
+        settings.ffmpeg_bin,
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        f"testsrc=duration={duration}:size=160x90:rate=10",
+        "-f",
+        "lavfi",
+        "-i",
+        f"sine=frequency=440:duration={duration}",
+        "-shortest",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        str(path),
+    ]
+    subprocess.run(cmd, check=True, capture_output=True)
+    return path
+
+
+def _fake_segments() -> list[Segment]:
+    return [
+        Segment(
+            text="Secret one",
+            start=0.0,
+            end=1.0,
+            words=[Word("Secret", 0.0, 0.5), Word("one", 0.5, 1.0)],
+        ),
+        Segment(
+            text="Why two",
+            start=1.0,
+            end=2.0,
+            words=[Word("Why", 1.0, 1.5), Word("two", 1.5, 2.0)],
+        ),
+        Segment(
+            text="How to three",
+            start=2.0,
+            end=3.0,
+            words=[
+                Word("How", 2.0, 2.3),
+                Word("to", 2.3, 2.6),
+                Word("three", 2.6, 3.0),
+            ],
+        ),
+    ]
+
+
+def _fake_detections() -> list[FaceDetection]:
+    return [
+        FaceDetection(t=i * 0.2, x=20.0, y=10.0, w=30.0, h=30.0, mouth_open=0.4)
+        for i in range(6)
+    ]
+
+
+def _install_fakes(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        transcribe,
+        "transcribe",
+        lambda video, settings, work_dir, cancel=None: _fake_segments(),
+    )
+    monkeypatch.setattr(
+        faces,
+        "detect_faces",
+        lambda video, start, end, sample_fps=5.0, cancel=None, settings=None: _fake_detections(),
+    )
+    monkeypatch.setattr(
+        speakers,
+        "audio_envelope",
+        lambda video, start, end, settings, hop_sec=0.05, cancel=None: [],
+    )
+
+    def fake_render(
+        video,
+        out_path,
+        start,
+        end,
+        video_info,
+        trajectory,
+        ass_path,
+        settings,
+        progress_cb=None,
+        cancel=None,
+        layout_trajectory=None,
+        caption_renderer=None,
+        burn_captions=True,
+    ):
+        out_path = Path(out_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            [
+                settings.ffmpeg_bin,
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=1:size=160x90:rate=10",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                str(out_path),
+            ],
+            check=True,
+            capture_output=True,
+        )
+        if progress_cb is not None:
+            progress_cb(1.0)
+
+    monkeypatch.setattr(render, "render_short", fake_render)
+
+
+def _wait_terminal(client: TestClient, job_id: str, timeout: float = 30.0) -> dict:
+    deadline = time.monotonic() + timeout
+    last: dict = {}
+    while time.monotonic() < deadline:
+        resp = client.get(f"/api/jobs/{job_id}")
+        assert resp.status_code == 200
+        last = resp.json()
+        if last["status"] in ("done", "error", "cancelled"):
+            return last
+        time.sleep(0.05)
+    raise AssertionError(f"job did not finish in time: {last}")
+
+
+def _post_job(
+    client: TestClient,
+    video: Path,
+    *,
+    length_sec: int = 30,
+    smart_framing: bool = True,
+):
+    payload = {
+        "styleId": "bold-pop",
+        "lengthSec": length_sec,
+        "countMode": "auto",
+        "customCount": 1,
+        "smartFraming": smart_framing,
+    }
+    with video.open("rb") as fh:
+        return client.post(
+            "/api/jobs",
+            files={"file": ("clip.mp4", fh, "video/mp4")},
+            data={"settings": json.dumps(payload)},
+        )
+
+
+def test_job_lifecycle_renders_short(
+    tmp_path: Path, real_settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_fakes(monkeypatch)
+    video = _make_video(tmp_path / "src.mp4", real_settings, 32)
+    client = TestClient(create_app(real_settings))
+
+    resp = _post_job(client, video, length_sec=30)
+    assert resp.status_code == 202
+    job_id = resp.json()["jobId"]
+
+    job = _wait_terminal(client, job_id)
+    assert job["status"] == "done", job
+    assert job["progress"]["percent"] == 100
+    assert len(job["shorts"]) == 1
+    short = job["shorts"][0]
+    assert short["id"] == "short-1"
+    assert short["title"]
+    assert isinstance(short["hookScore"], int)
+    assert short["durationSec"] == 30
+    assert short["startAtSec"] == 0
+    assert short["captionLines"]
+    assert all(
+        {"text", "startSec", "endSec"} <= set(line) for line in short["captionLines"]
+    )
+    assert isinstance(short["gradient"], str) and short["gradient"]
+    assert short["fileName"].endswith(".mp4")
+    assert short["videoUrl"] == f"/api/jobs/{job_id}/shorts/short-1/file"
+
+    file_resp = client.get(short["videoUrl"])
+    assert file_resp.status_code == 200
+    assert file_resp.headers["content-type"].startswith("video/mp4")
+    assert len(file_resp.content) > 0
+
+    range_resp = client.get(short["videoUrl"], headers={"Range": "bytes=0-99"})
+    assert range_resp.status_code == 206
+    assert len(range_resp.content) == 100
+    assert range_resp.headers["content-range"].startswith("bytes 0-99/")
+
+
+def test_job_too_short_errors(
+    tmp_path: Path, real_settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_fakes(monkeypatch)
+    video = _make_video(tmp_path / "short.mp4", real_settings, 5)
+    client = TestClient(create_app(real_settings))
+
+    resp = _post_job(client, video, length_sec=30)
+    assert resp.status_code == 202
+    job = _wait_terminal(client, resp.json()["jobId"])
+    assert job["status"] == "error"
+    assert "too short" in job["error"].lower()
+    assert job["error"] == "This video is too short for a 30s short."
+
+
+def test_cancel_job_cleans_and_marks_cancelled(
+    tmp_path: Path, real_settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started = threading.Event()
+
+    def blocking_transcribe(video, settings, work_dir, cancel=None):
+        started.set()
+        while True:
+            if cancel is not None and cancel.is_set():
+                raise CancelledError("cancelled")
+            time.sleep(0.01)
+
+    monkeypatch.setattr(transcribe, "transcribe", blocking_transcribe)
+    video = _make_video(tmp_path / "src.mp4", real_settings, 32)
+    client = TestClient(create_app(real_settings))
+
+    resp = _post_job(client, video, length_sec=30)
+    assert resp.status_code == 202
+    job_id = resp.json()["jobId"]
+    assert started.wait(10)
+
+    cancel_resp = client.post(f"/api/jobs/{job_id}/cancel")
+    assert cancel_resp.status_code == 200
+    assert cancel_resp.json() == {"ok": True}
+
+    job = _wait_terminal(client, job_id)
+    assert job["status"] == "cancelled"
+    assert not (real_settings.work_dir / job_id).exists()
+
+
+def test_delete_short_hides_but_keeps_file_then_delete_job_removes(
+    tmp_path: Path, real_settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_fakes(monkeypatch)
+    video = _make_video(tmp_path / "src.mp4", real_settings, 32)
+    client = TestClient(create_app(real_settings))
+
+    resp = _post_job(client, video, length_sec=30)
+    job_id = resp.json()["jobId"]
+    job = _wait_terminal(client, job_id)
+    assert job["status"] == "done"
+    short = job["shorts"][0]
+    job_dir = real_settings.work_dir / job_id
+    rendered = job_dir / "short-1.mp4"
+    assert rendered.is_file()
+
+    del_resp = client.delete(f"/api/jobs/{job_id}/shorts/{short['id']}")
+    assert del_resp.status_code == 200
+    assert del_resp.json() == {"ok": True}
+
+    job_after = client.get(f"/api/jobs/{job_id}").json()
+    assert job_after["shorts"] == []
+    file_resp = client.get(short["videoUrl"])
+    assert file_resp.status_code == 200
+    assert file_resp.headers["content-type"] == "video/mp4"
+    assert rendered.is_file()
+
+    job_del = client.delete(f"/api/jobs/{job_id}")
+    assert job_del.status_code == 200
+    assert job_del.json() == {"ok": True}
+    assert not job_dir.exists()
+    assert client.get(f"/api/jobs/{job_id}").status_code == 404
+
+
+def test_get_unknown_job_404(real_settings: Settings) -> None:
+    client = TestClient(create_app(real_settings))
+    assert client.get("/api/jobs/does-not-exist").status_code == 404
+    assert client.post("/api/jobs/does-not-exist/cancel").status_code == 404
+    assert client.delete("/api/jobs/does-not-exist").status_code == 404
+
+
+def test_smart_framing_false_uses_center_crop(
+    tmp_path: Path, real_settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_fakes(monkeypatch)
+    calls: list[bool] = []
+    orig = speakers.build_crop_trajectory
+
+    def spy(*args, **kwargs):
+        calls.append(kwargs.get("smart", True))
+        return orig(*args, **kwargs)
+
+    monkeypatch.setattr(speakers, "build_crop_trajectory", spy)
+    detect_calls: list[object] = []
+    monkeypatch.setattr(
+        faces,
+        "detect_faces",
+        lambda *args, **kwargs: detect_calls.append((args, kwargs)) or [],
+    )
+
+    video = _make_video(tmp_path / "src.mp4", real_settings, 32)
+    client = TestClient(create_app(real_settings))
+    resp = _post_job(client, video, length_sec=30, smart_framing=False)
+    job = _wait_terminal(client, resp.json()["jobId"])
+    assert job["status"] == "done", job
+    assert calls
+    assert all(smart is False for smart in calls)
+    assert detect_calls == []
+
+
+def test_smart_framing_string_false_uses_center_crop(
+    tmp_path: Path, real_settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_fakes(monkeypatch)
+    calls: list[bool] = []
+    orig = speakers.build_crop_trajectory
+
+    def spy(*args, **kwargs):
+        calls.append(kwargs.get("smart", True))
+        return orig(*args, **kwargs)
+
+    monkeypatch.setattr(speakers, "build_crop_trajectory", spy)
+    detect_calls: list[object] = []
+    monkeypatch.setattr(
+        faces,
+        "detect_faces",
+        lambda *args, **kwargs: detect_calls.append((args, kwargs)) or [],
+    )
+
+    video = _make_video(tmp_path / "src.mp4", real_settings, 32)
+    client = TestClient(create_app(real_settings))
+    resp = _post_job(client, video, length_sec=30, smart_framing="false")  # type: ignore[arg-type]
+    job = _wait_terminal(client, resp.json()["jobId"])
+    assert job["status"] == "done", job
+    assert calls
+    assert all(smart is False for smart in calls)
+    assert detect_calls == []
+
+
+def test_create_job_rejects_non_positive_length(real_settings: Settings) -> None:
+    client = TestClient(create_app(real_settings))
+    for bad_length in (0, -30, "abc", True, 30.5, 45):
+        payload = {
+            "styleId": "bold-pop",
+            "lengthSec": bad_length,
+            "countMode": "auto",
+            "customCount": 1,
+            "smartFraming": True,
+        }
+        resp = client.post(
+            "/api/jobs",
+            files={"file": ("clip.mp4", b"not-a-video", "video/mp4")},
+            data={"settings": json.dumps(payload)},
+        )
+        assert resp.status_code == 400
+        assert "lengthSec" in resp.json()["detail"]
+
+
+def test_third_concurrent_job_stays_queued_until_slot_frees(
+    tmp_path: Path, real_settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_fakes(monkeypatch)
+    gate = threading.Event()
+    lock = threading.Lock()
+    calls: list[Path] = []
+    two_started = threading.Event()
+
+    def gated_transcribe(video, settings, work_dir, cancel=None):
+        with lock:
+            calls.append(Path(work_dir))
+            if len(calls) >= 2:
+                two_started.set()
+            position = len(calls)
+        if position <= 2:
+            while not gate.is_set():
+                if cancel is not None and cancel.is_set():
+                    raise CancelledError("cancelled")
+                time.sleep(0.01)
+        return _fake_segments()
+
+    monkeypatch.setattr(transcribe, "transcribe", gated_transcribe)
+    video = _make_video(tmp_path / "src.mp4", real_settings, 32)
+    client = TestClient(create_app(real_settings))
+    ids = [
+        _post_job(client, video, length_sec=30).json()["jobId"] for _ in range(3)
+    ]
+    try:
+        assert two_started.wait(10)
+        time.sleep(0.15)
+        assert client.get(f"/api/jobs/{ids[0]}").json()["status"] == "running"
+        assert client.get(f"/api/jobs/{ids[1]}").json()["status"] == "running"
+        third = client.get(f"/api/jobs/{ids[2]}").json()
+        assert third["status"] == "queued"
+        assert third["progress"]["percent"] == 0
+        assert len(calls) == 2
+
+        gate.set()
+        for job_id in ids:
+            assert _wait_terminal(client, job_id)["status"] == "done"
+        assert len(calls) == 3
+    finally:
+        gate.set()
+
+
+def test_cancel_and_delete_queued_jobs_do_not_block(
+    tmp_path: Path, real_settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_fakes(monkeypatch)
+    gate = threading.Event()
+    lock = threading.Lock()
+    calls: list[Path] = []
+    two_started = threading.Event()
+
+    def gated_transcribe(video, settings, work_dir, cancel=None):
+        with lock:
+            calls.append(Path(work_dir))
+            if len(calls) >= 2:
+                two_started.set()
+            position = len(calls)
+        if position <= 2:
+            while not gate.is_set():
+                if cancel is not None and cancel.is_set():
+                    raise CancelledError("cancelled")
+                time.sleep(0.01)
+        return _fake_segments()
+
+    monkeypatch.setattr(transcribe, "transcribe", gated_transcribe)
+    video = _make_video(tmp_path / "src.mp4", real_settings, 32)
+    client = TestClient(create_app(real_settings))
+    first_two = [
+        _post_job(client, video, length_sec=30).json()["jobId"] for _ in range(2)
+    ]
+    try:
+        assert two_started.wait(10)
+        queued_cancel = _post_job(client, video, length_sec=30).json()["jobId"]
+        queued_delete = _post_job(client, video, length_sec=30).json()["jobId"]
+        time.sleep(0.15)
+        assert client.get(f"/api/jobs/{queued_cancel}").json()["status"] == "queued"
+        assert client.get(f"/api/jobs/{queued_delete}").json()["status"] == "queued"
+
+        started = time.monotonic()
+        cancel_resp = client.post(f"/api/jobs/{queued_cancel}/cancel")
+        cancel_elapsed = time.monotonic() - started
+        assert cancel_resp.status_code == 200
+        assert cancel_elapsed < 2.0
+        assert client.get(f"/api/jobs/{queued_cancel}").json()["status"] == "cancelled"
+        assert not (real_settings.work_dir / queued_cancel).exists()
+
+        started = time.monotonic()
+        delete_resp = client.delete(f"/api/jobs/{queued_delete}")
+        delete_elapsed = time.monotonic() - started
+        assert delete_resp.status_code == 200
+        assert delete_elapsed < 2.0
+        assert client.get(f"/api/jobs/{queued_delete}").status_code == 404
+        assert not (real_settings.work_dir / queued_delete).exists()
+
+        gate.set()
+        for job_id in first_two:
+            assert _wait_terminal(client, job_id)["status"] == "done"
+        assert len(calls) == 2
+    finally:
+        gate.set()
+
+
+def test_create_job_removes_work_dir_when_upload_copy_fails(
+    real_settings: Settings,
+) -> None:
+    from clipforge_backend.jobs import JobStore
+
+    class FailingUpload:
+        def read(self, size: int = -1) -> bytes:
+            raise OSError("disk read failed")
+
+    store = JobStore(real_settings)
+    with pytest.raises(OSError):
+        store.create_job(FailingUpload(), "clip.mp4", {})
+    work_root = Path(real_settings.work_dir)
+    assert list(work_root.iterdir()) == []
+
+
+def test_cancel_keeps_work_dir_until_worker_exits(
+    tmp_path: Path, real_settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+
+    from clipforge_backend import jobs, pipeline
+    from clipforge_backend.jobs import JobStore
+
+    monkeypatch.setattr(jobs, "_CANCEL_JOIN_TIMEOUT", 0.05, raising=False)
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_pipeline(job_id, source_path, payload, work_dir, settings, store, cancel):
+        started.set()
+        release.wait(timeout=5.0)
+        raise CancelledError("Job cancelled")
+
+    monkeypatch.setattr(pipeline, "run_pipeline", slow_pipeline)
+    store = JobStore(real_settings)
+    job_id = store.create_job(io.BytesIO(b"data"), "clip.mp4", {})
+    assert started.wait(timeout=2.0)
+    work_dir = Path(real_settings.work_dir) / job_id
+    assert work_dir.is_dir()
+
+    assert store.cancel_job(job_id) is True
+    # Worker is still alive, so its directory must not be removed underneath it.
+    assert work_dir.is_dir()
+
+    release.set()
+    state = store._jobs[job_id]
+    assert state.thread is not None
+    state.thread.join(timeout=2.0)
+    assert not work_dir.exists()
+
+
+def test_found_count_reported_when_moments_finish(
+    tmp_path: Path, real_settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from clipforge_backend import moments, pipeline, probe
+
+    _install_fakes(monkeypatch)
+    video = _make_video(tmp_path / "src.mp4", real_settings, 32)
+    events: list[tuple[float, int, int | None]] = []
+
+    class RecordingStore:
+        def update_progress(self, job_id, *, percent, stage_index, found_count=None, detail=None):
+            events.append((percent, stage_index, found_count))
+
+        def set_shorts(self, job_id, shorts):
+            pass
+
+    pipeline.run_pipeline(
+        "job-1",
+        video,
+        {"styleId": "bold-pop", "lengthSec": 30, "countMode": "auto", "customCount": 1, "smartFraming": False},
+        tmp_path / "work",
+        real_settings,
+        RecordingStore(),
+        None,
+    )
+    moment_events = [e for e in events if e[1] == pipeline.STAGE_MOMENTS]
+    assert moment_events
+    # As soon as moments are selected (still at 25%), foundCount is known.
+    assert any(pct == 25 and found == 1 for pct, _, found in moment_events)
+
+
+def test_completed_jobs_persist_across_restart_and_are_listed(
+    tmp_path: Path, real_settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_fakes(monkeypatch)
+    video = _make_video(tmp_path / "src.mp4", real_settings, 32)
+    client = TestClient(create_app(real_settings))
+    resp = _post_job(client, video, length_sec=30)
+    job_id = resp.json()["jobId"]
+    job = _wait_terminal(client, job_id)
+    assert job["status"] == "done", job
+    assert job["sourceName"] == "clip.mp4"
+    assert job["createdAt"]
+    short = job["shorts"][0]
+
+    # Source uploads are retained so captions can be re-rendered later.
+    job_dir = real_settings.work_dir / job_id
+    assert list(job_dir.glob("source.*"))
+
+    # A fresh app instance (simulating a backend restart) restores the job.
+    restarted = TestClient(create_app(real_settings))
+    listed = restarted.get("/api/jobs")
+    assert listed.status_code == 200
+    jobs = listed.json()["jobs"]
+    assert [item["id"] for item in jobs] == [job_id]
+    restored = jobs[0]
+    assert restored["sourceName"] == "clip.mp4"
+    assert restored["settings"]["lengthSec"] == 30
+    assert restored["shorts"][0]["id"] == short["id"]
+    assert restored["shorts"][0]["title"] == short["title"]
+    file_resp = restarted.get(restored["shorts"][0]["videoUrl"])
+    assert file_resp.status_code == 200
+    assert len(file_resp.content) > 0
+
+
+def test_deleted_short_stays_hidden_after_restart(
+    tmp_path: Path, real_settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_fakes(monkeypatch)
+    video = _make_video(tmp_path / "src.mp4", real_settings, 32)
+    client = TestClient(create_app(real_settings))
+    job_id = _post_job(client, video, length_sec=30).json()["jobId"]
+    job = _wait_terminal(client, job_id)
+    assert job["status"] == "done"
+    short_id = job["shorts"][0]["id"]
+    assert client.delete(f"/api/jobs/{job_id}/shorts/{short_id}").status_code == 200
+
+    restarted = TestClient(create_app(real_settings))
+    assert restarted.get("/api/jobs").json()["jobs"] == []
+    assert restarted.get(f"/api/jobs/{job_id}").status_code == 404
+
+
+def test_cleanup_removes_incomplete_job_dirs_but_keeps_done(
+    tmp_path: Path, real_settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_fakes(monkeypatch)
+    video = _make_video(tmp_path / "src.mp4", real_settings, 32)
+    client = TestClient(create_app(real_settings))
+    job_id = _post_job(client, video, length_sec=30).json()["jobId"]
+    assert _wait_terminal(client, job_id)["status"] == "done"
+
+    stale = real_settings.work_dir / "stale123"
+    stale.mkdir(parents=True)
+    (stale / ".quickcuts-owner.json").write_text(
+        json.dumps({"schema": 1, "jobId": "stale123"}), encoding="utf-8"
+    )
+    legacy = real_settings.work_dir / "legacy-stale"
+    legacy.mkdir(parents=True)
+    (legacy / "job.json").write_text(json.dumps({"id": "legacy-stale", "status": "running"}))
+
+    restarted = TestClient(create_app(real_settings))
+    assert not stale.exists()
+    assert legacy.is_dir()
+    assert [item["id"] for item in restarted.get("/api/jobs").json()["jobs"]] == [job_id]
+
+
+def test_caption_style_update_saves_metadata_and_download_bakes_captions(
+    tmp_path: Path, real_settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_fakes(monkeypatch)
+    captured: list[object] = []
+
+    def capturing_render(
+        video,
+        out_path,
+        start,
+        end,
+        video_info,
+        trajectory,
+        ass_path,
+        settings,
+        progress_cb=None,
+        cancel=None,
+        layout_trajectory=None,
+        caption_renderer=None,
+        burn_captions=True,
+    ):
+        captured.append(caption_renderer)
+        out_path = Path(out_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            [
+                settings.ffmpeg_bin,
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=1:size=160x90:rate=10",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                str(out_path),
+            ],
+            check=True,
+            capture_output=True,
+        )
+        if progress_cb is not None:
+            progress_cb(1.0)
+
+    monkeypatch.setattr(render, "render_short", capturing_render)
+    video = _make_video(tmp_path / "src.mp4", real_settings, 32)
+    client = TestClient(create_app(real_settings))
+    job_id = _post_job(client, video, length_sec=30).json()["jobId"]
+    job = _wait_terminal(client, job_id)
+    assert job["status"] == "done", job
+    short = job["shorts"][0]
+    assert short["captionsBaked"] is False
+    assert short["downloadUrl"] == f"/api/jobs/{job_id}/shorts/short-1/download"
+    assert short["captionOffsetX"] == 0.0
+    assert short["captionOffsetY"] == 0.0
+    assert short["captionScale"] == 1.0
+    # The pipeline renders a clean base video without captions.
+    assert len(captured) == 1
+    assert captured[-1] is None
+
+    resp = client.post(
+        f"/api/jobs/{job_id}/shorts/short-1/caption-style",
+        json={"offsetX": 0.1, "offsetY": -0.2, "scale": 1.4},
+    )
+    assert resp.status_code == 200, resp.text
+    updated = resp.json()["short"]
+    assert updated["captionOffsetX"] == 0.1
+    assert updated["captionOffsetY"] == -0.2
+    assert updated["captionScale"] == 1.4
+    # Saving the caption layout does not re-encode the preview video.
+    assert len(captured) == 1
+
+    download = client.get(short["downloadUrl"])
+    assert download.status_code == 200, download.text
+    assert download.headers["content-type"].startswith("video/mp4")
+    assert "attachment" in download.headers.get("content-disposition", "")
+    assert len(download.content) > 0
+    # Downloading bakes the current caption layout into a separate file.
+    assert len(captured) == 2
+    renderer = captured[-1]
+    assert renderer.offset_x == 0.1
+    assert renderer.offset_y == -0.2
+    assert renderer.font_scale == 1.4
+    assert (real_settings.work_dir / job_id / "short-1.mp4").is_file()
+
+    # A second download with the same layout reuses the baked file.
+    again = client.get(short["downloadUrl"])
+    assert again.status_code == 200
+    assert len(captured) == 2
+
+    # Persisted metadata keeps the adjustment across restarts.
+    restarted = TestClient(create_app(real_settings))
+    restored = restarted.get(f"/api/jobs/{job_id}").json()["shorts"][0]
+    assert restored["captionOffsetX"] == 0.1
+    assert restored["captionOffsetY"] == -0.2
+    assert restored["captionScale"] == 1.4
+    assert restored["captionsBaked"] is False
+    assert (real_settings.work_dir / job_id / "short-1.render.json").is_file()
+
+
+def test_legacy_baked_job_downloads_existing_file_without_rerender(
+    tmp_path: Path, real_settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_fakes(monkeypatch)
+    video = _make_video(tmp_path / "src.mp4", real_settings, 32)
+    client = TestClient(create_app(real_settings))
+    job_id = _post_job(client, video, length_sec=30).json()["jobId"]
+    job = _wait_terminal(client, job_id)
+    assert job["status"] == "done"
+
+    # Simulate an older saved job whose MP4 already has captions burned in.
+    meta_path = real_settings.work_dir / job_id / "job.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta["shorts"][0].pop("captionsBaked", None)
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+
+    calls: list[object] = []
+    monkeypatch.setattr(
+        render,
+        "render_short",
+        lambda *args, **kwargs: calls.append(kwargs) or (_ for _ in ()).throw(
+            AssertionError("legacy download should not re-render")
+        ),
+    )
+    restarted = TestClient(create_app(real_settings))
+    restored = restarted.get(f"/api/jobs/{job_id}").json()["shorts"][0]
+    assert restored["captionsBaked"] is True
+    download = restarted.get(restored["downloadUrl"])
+    assert download.status_code == 200
+    assert len(download.content) > 0
+    assert calls == []
+
+def test_caption_style_update_validates_and_handles_missing_source(
+    tmp_path: Path, real_settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_fakes(monkeypatch)
+    video = _make_video(tmp_path / "src.mp4", real_settings, 32)
+    client = TestClient(create_app(real_settings))
+    job_id = _post_job(client, video, length_sec=30).json()["jobId"]
+    job = _wait_terminal(client, job_id)
+    assert job["status"] == "done"
+
+    for bad in (
+        {"offsetX": 2.0, "offsetY": 0.0, "scale": 1.0},
+        {"offsetX": 0.0, "offsetY": -2.0, "scale": 1.0},
+        {"offsetX": 0.0, "offsetY": 0.0, "scale": 5.0},
+        {"offsetX": 0.0, "offsetY": 0.0, "scale": 0.1},
+    ):
+        resp = client.post(
+            f"/api/jobs/{job_id}/shorts/short-1/caption-style", json=bad
+        )
+        assert resp.status_code == 400
+
+    missing = client.post(
+        "/api/jobs/nope/shorts/short-1/caption-style",
+        json={"offsetX": 0.0, "offsetY": 0.0, "scale": 1.0},
+    )
+    assert missing.status_code == 404
+
+    job_dir = real_settings.work_dir / job_id
+    for source in job_dir.glob("source.*"):
+        source.unlink()
+    gone = client.post(
+        f"/api/jobs/{job_id}/shorts/short-1/caption-style",
+        json={"offsetX": 0.0, "offsetY": 0.0, "scale": 1.0},
+    )
+    assert gone.status_code == 409
+
+
+def test_pipeline_progress_never_goes_backwards_across_multiple_shorts(
+    tmp_path: Path, real_settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from clipforge_backend import moments, pipeline, probe
+
+    _install_fakes(monkeypatch)
+    video = _make_video(tmp_path / "src.mp4", real_settings, 92)
+    info = probe.probe_video(video, real_settings)
+    monkeypatch.setattr(
+        pipeline.moments,
+        "select_moments",
+        lambda segments, duration, length_sec, count: [
+            moments.Moment(start=0.0, end=30.0, title="One", hook_score=90),
+            moments.Moment(start=30.0, end=60.0, title="Two", hook_score=80),
+            moments.Moment(start=60.0, end=90.0, title="Three", hook_score=70),
+        ],
+    )
+    events: list[tuple[float, int]] = []
+
+    class RecordingStore:
+        def update_progress(self, job_id, *, percent, stage_index, found_count=None, detail=None):
+            events.append((float(percent), int(stage_index)))
+
+        def set_shorts(self, job_id, shorts):
+            pass
+
+    pipeline.run_pipeline(
+        "job-progress",
+        video,
+        {
+            "styleId": "bold-pop",
+            "lengthSec": 30,
+            "countMode": "custom",
+            "customCount": 3,
+            "smartFraming": True,
+        },
+        tmp_path / "work-progress",
+        real_settings,
+        RecordingStore(),
+        None,
+    )
+    percents = [pct for pct, _ in events]
+    stages = [stage for _, stage in events]
+    assert all(b >= a - 1e-6 for a, b in zip(percents, percents[1:])), percents
+    assert stages == sorted(stages), stages
+    assert percents[-1] == 100.0
