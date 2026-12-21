@@ -186,6 +186,7 @@
 
 .processing-foot {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
@@ -208,6 +209,7 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .processing-progress .progress-track.is-indeterminate .progress-fill,
   .stage-pulse {
     animation: none;
   }

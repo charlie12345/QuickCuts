@@ -26,16 +26,13 @@ describe('ImportScreen smart framing', () => {
     render(
       <ImportScreen
         source={null}
-        fileError={null}
+        onSourceChange={() => {}}
         settings={DEFAULT_SETTINGS}
         enginesReady
         missingEngineNames={[]}
         smartFraming
         onSmartFramingChange={onSmartFramingChange}
         backendReachable
-        onFile={() => {}}
-        onDemo={() => {}}
-        onClearSource={() => {}}
         onSettingsChange={() => {}}
         onStart={() => {}}
         onOpenEngines={() => {}}

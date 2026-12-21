@@ -252,7 +252,7 @@ def test_transcribe_cpu_corrupt_model_fails_closed_with_gui_instructions(
 def test_transcribe_empty_wav_returns_empty(
     video_with_audio: Path, real_settings: Settings, monkeypatch: pytest.MonkeyPatch
 ):
-    wav_path = real_settings.work_dir / f"{video_with_audio.stem}.wav"
+    wav_path = real_settings.work_dir / f"{video_with_audio.name}.wav"
     with wave.open(str(wav_path), "wb") as wav:
         wav.setnchannels(1)
         wav.setsampwidth(2)

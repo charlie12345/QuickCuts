@@ -36,6 +36,12 @@ QUICKCUTS_REMOTE=1 ./scripts/start-quickcuts.sh
 
 This binds to `0.0.0.0`, generates a token in `~/.local/state/quickcuts/auth-token` (or uses `QUICKCUTS_AUTH_TOKEN`), and opens a link containing `#token=...`; launcher notifications omit the token. Legacy `?token=...` URLs are still accepted, and media requests may still carry the token in the query string. The remote launcher runs the backend with access logging disabled. API requests require the token; `/api/health` stays public. Treat tokenized URLs as secrets.
 
+### Import a YouTube video
+
+Install [`yt-dlp[default]`](https://github.com/yt-dlp/yt-dlp#installation), Node.js 22+ and FFmpeg on the backend's `PATH`. These tools are not bundled. Local uploads do not require yt-dlp or Node.js.
+
+Paste a public video link and choose **Preview video** to check its title and duration. **Find my shorts** downloads one recording on the server (up to four hours, up to 1080p). You can follow or cancel the download in Jobs. Playlists, live streams and sign-in are not supported. Only import videos you have permission to use.
+
 ### Development backend and front end
 
 ```bash
@@ -71,7 +77,10 @@ This builds the frontend, bundles a Python runtime and the locked core backend d
 - `GET /api/transcription/status` — CPU and ROCm Whisper backend availability.
 - `GET /api/settings` and `PUT /api/settings` — persisted encoder, transcription backend, model, and fallback choices.
 - `GET /api/storage` and `POST /api/storage/cleanup` — real disk usage and safe cache cleanup.
-- `POST /api/jobs` — multipart upload (`file` + `settings` JSON) returning `{ jobId }`.
+- `GET /api/jobs` — Jobs on the import screen shows progress and results across browsers. After upload, choose **Run in background** or close the tab. **Cancel** stops processing.
+- `POST /api/jobs/{jobId}/retry` — retry a failed or cancelled job using the saved upload and settings. Jobs interrupted by a server restart can be retried from the beginning.
+- `POST /api/youtube/preview` — JSON `{ "url": "…" }` returning `{ id, title, durationSec }`.
+- `POST /api/jobs` — multipart `settings` JSON and either `file` or `youtubeUrl`, returning `{ jobId }`.
 - `GET /api/jobs/{jobId}` — status, progress detail, and rendered shorts.
 - `POST /api/jobs/{jobId}/cancel`, `DELETE /api/jobs/{jobId}`, `DELETE /api/jobs/{jobId}/shorts/{shortId}`, `POST /api/jobs/{jobId}/shorts/{shortId}/restore`.
 - `GET /api/jobs/{jobId}/shorts/{shortId}/file` and `/download` — rendered MP4 and caption-baked download.

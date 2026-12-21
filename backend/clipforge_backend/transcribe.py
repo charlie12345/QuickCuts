@@ -103,7 +103,8 @@ def transcribe(
 
     work_dir = Path(work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
-    wav_path = work_dir / f"{Path(video).stem}.wav"
+    # Keep extracted audio distinct from the original, even for WAV uploads.
+    wav_path = work_dir / f"{Path(video).name}.wav"
     extract_audio(Path(video), wav_path, settings, cancel=cancel)
 
     if cancel is not None and cancel.is_set():

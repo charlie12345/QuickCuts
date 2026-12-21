@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readVideoDuration } from '../lib/video';
 
 class FakeVideo {
@@ -36,18 +36,25 @@ afterEach(() => {
 });
 
 describe('readVideoDuration', () => {
+  const file = new File(['video'], 'test.mp4');
+  beforeEach(() => {
+    vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:test');
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+  });
+
   it('resolves the duration even though cleanup resets the element', async () => {
     const fake = new FakeVideo();
     vi.spyOn(document, 'createElement').mockReturnValue(fake as unknown as HTMLElement);
-    const promise = readVideoDuration('blob:test');
+    const promise = readVideoDuration(file);
     fake.emit('loadedmetadata');
     await expect(promise).resolves.toBe(60);
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:test');
   });
 
   it('rejects when the video errors', async () => {
     const fake = new FakeVideo();
     vi.spyOn(document, 'createElement').mockReturnValue(fake as unknown as HTMLElement);
-    const promise = readVideoDuration('blob:test');
+    const promise = readVideoDuration(file);
     fake.emit('error');
     await expect(promise).rejects.toThrow(/metadata/i);
   });
@@ -56,10 +63,11 @@ describe('readVideoDuration', () => {
     vi.useFakeTimers();
     const fake = new FakeVideo();
     vi.spyOn(document, 'createElement').mockReturnValue(fake as unknown as HTMLElement);
-    const promise = readVideoDuration('blob:test', 100);
+    const promise = readVideoDuration(file, 100);
     const assertion = expect(promise).rejects.toThrow(/timed out/i);
     await vi.advanceTimersByTimeAsync(100);
     await assertion;
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:test');
     vi.useRealTimers();
   });
 });

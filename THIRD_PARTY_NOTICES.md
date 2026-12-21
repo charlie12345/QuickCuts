@@ -84,6 +84,7 @@ source archive. Their own upstream licenses and terms apply, and users or
 distributors are responsible for reviewing them. See
 [`licenses/OPTIONAL_ENGINES.md`](licenses/OPTIONAL_ENGINES.md) for the separate
 disclosure.
+YouTube import uses separately installed yt-dlp, yt-dlp-ejs, Node.js and FFmpeg.
 
 ## Source archive
 

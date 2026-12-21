@@ -2,7 +2,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fetchBackendStatus } from '../services/api';
 import { HttpEngineService } from '../services/httpEngineService';
 import { HttpClipService, normalizeVideoUrl } from '../services/httpClipService';
-import { DEMO_SOURCE } from '../data/demoShorts';
 import type { ProcessProgress, ProcessRequest } from '../types';
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -268,11 +267,11 @@ describe('HttpClipService', () => {
   };
 
   function makeRequest(): ProcessRequest {
+    const file = new File(['video-bytes'], 'clip.mp4', { type: 'video/mp4' });
     return {
-      source: DEMO_SOURCE,
+      source: { id: 'local', name: file.name, durationSec: 2520, sizeBytes: file.size, file },
       settings,
       count: 6,
-      file: new File(['video-bytes'], 'clip.mp4', { type: 'video/mp4' }),
       sourceKind: 'real',
     };
   }
@@ -338,6 +337,7 @@ describe('HttpClipService', () => {
     expect(postCall).toBeTruthy();
     const body = postCall?.[1]?.body as FormData;
     expect(body).toBeInstanceOf(FormData);
+    expect(body.has('youtubeUrl')).toBe(false);
     const file = body.get('file') as File;
     expect(file.name).toBe('clip.mp4');
     expect(JSON.parse(String(body.get('settings')))).toEqual({
@@ -358,6 +358,31 @@ describe('HttpClipService', () => {
       jobId: 'job-1',
       videoUrl: '/api/jobs/job-1/shorts/short-1/file',
     });
+  });
+
+  it('submits only the YouTube URL and settings and reports the download before transcription', async () => {
+    const youtubeUrl = 'https://youtu.be/abc123_DEF0?t=20';
+    vi.mocked(fetch)
+      .mockResolvedValueOnce(jsonResponse({ jobId: 'from-link' }, 202))
+      .mockResolvedValueOnce(jsonResponse({ status: 'queued' }))
+      .mockResolvedValueOnce(jsonResponse({ status: 'running', progress: { detail: { phase: 'downloading' } } }))
+      .mockResolvedValueOnce(jsonResponse({ status: 'running', progress: { stageIndex: 1, percent: 5 } }))
+      .mockResolvedValueOnce(jsonResponse({ status: 'done', shorts: [] }));
+    const events: ProcessProgress[] = [];
+    const pending = new HttpClipService().process({
+      source: { id: 'youtube-abc123_DEF0', name: 'Interview', durationSec: 2520, youtubeUrl },
+      settings,
+      count: 6,
+    }, (progress) => events.push(progress));
+    await vi.advanceTimersByTimeAsync(2000);
+    await pending;
+
+    const form = vi.mocked(fetch).mock.calls[0][1]?.body as FormData;
+    expect(form.get('youtubeUrl')).toBe(youtubeUrl);
+    expect(form.has('file')).toBe(false);
+    expect(JSON.parse(String(form.get('settings')))).toEqual(settings);
+    expect(events.map((p) => p.detail?.phase)).toEqual(['queued', 'downloading', undefined, undefined]);
+    expect(events[2]).toMatchObject({ stageIndex: 0, percent: 5 });
   });
 
   it('rejects with backend error message when job status is error', async () => {
@@ -465,6 +490,17 @@ describe('HttpClipService', () => {
     expect(svc.lastJobId).toBe('job-zero');
     expect(events.at(-1)).toMatchObject({ percent: 100, stageIndex: 3, foundCount: 0, etaSec: 0 });
   });
+  it('leaves the uploaded job running when the view detaches', async () => {
+    vi.mocked(fetch).mockResolvedValue(jsonResponse({ jobId: 'background' }));
+    const controller = new AbortController();
+    const service = new HttpClipService();
+    const pending = service.process(makeRequest(), vi.fn(), controller.signal);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(service.lastJobId).toBe('background');
+    controller.abort('detach');
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+    expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).endsWith('/cancel'))).toBe(false);
+  });
 });
 
 describe('normalizeVideoUrl', () => {
@@ -499,7 +535,7 @@ describe('fetchBackendStatus', () => {
 });
 
 describe('HttpClipService history', () => {
-  it('lists completed jobs with normalized shorts and settings', async () => {
+  it('keeps unfinished jobs alongside completed jobs with normalized results', async () => {
     vi.mocked(fetch).mockResolvedValue(
       jsonResponse({
         jobs: [
@@ -523,7 +559,8 @@ describe('HttpClipService history', () => {
               },
             ],
           },
-          { id: 'running', status: 'running', shorts: [] },
+          { id: 'running', status: 'running', progress: { percent: 38, etaSec: 20 }, shorts: [] },
+          { id: 'failed', status: 'error', error: 'Encoding failed' },
         ],
       }),
     );
@@ -532,7 +569,8 @@ describe('HttpClipService history', () => {
     const jobs = await svc.listJobs();
 
     expect(fetch).toHaveBeenCalledWith('/api/jobs', undefined);
-    expect(jobs).toHaveLength(1);
+    expect(jobs[1]).toMatchObject({ status: 'running', progress: { percent: 38, etaSec: 20 } });
+    expect(jobs[2]).toMatchObject({ status: 'error', error: 'Encoding failed' });
     expect(jobs[0]).toMatchObject({
       id: 'job-9',
       sourceName: 'podcast.mp4',
