@@ -120,6 +120,143 @@ def _patch_fake_install(
     return calls
 
 
+def test_resolve_pip_python_uses_current_interpreter_when_pip_available(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        cpu_runtime.importlib.util,
+        "find_spec",
+        lambda name: object() if name == "pip" else None,
+    )
+    monkeypatch.setattr(
+        cpu_runtime.subprocess,
+        "run",
+        lambda *args, **kwargs: pytest.fail("should not probe candidates when pip is available"),
+    )
+    assert cpu_runtime._resolve_pip_python() == Path(sys.executable)
+
+
+def test_resolve_pip_python_falls_back_to_base_prefix_when_venv_lacks_pip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base = tmp_path / "base"
+    base_bin = base / "bin"
+    base_bin.mkdir(parents=True)
+    expected = base_bin / f"python{sys.version_info.major}.{sys.version_info.minor}"
+    expected.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    expected.chmod(0o755)
+    venv_python = tmp_path / "venv" / "bin" / "python"
+    venv_python.parent.mkdir(parents=True)
+    venv_python.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    venv_python.chmod(0o755)
+    monkeypatch.setattr(sys, "executable", str(venv_python))
+    monkeypatch.setattr(sys, "base_prefix", str(base))
+    monkeypatch.setattr(
+        cpu_runtime.importlib.util,
+        "find_spec",
+        lambda name: None if name == "pip" else object(),
+    )
+    probes: list[tuple[list[str], dict]] = []
+
+    def fake_run(cmd, **kwargs):
+        probes.append((cmd, kwargs))
+        return SimpleNamespace(returncode=0 if cmd[0] == str(expected) else 1)
+
+    monkeypatch.setattr(cpu_runtime.subprocess, "run", fake_run)
+    assert cpu_runtime._resolve_pip_python() == expected
+    assert probes
+    assert probes[0][0] == [str(expected), "-m", "pip", "--version"]
+    assert probes[0][1]["env"]["PYTHONDONTWRITEBYTECODE"] == "1"
+    assert probes[0][1]["timeout"] == 10
+
+
+def test_resolve_pip_python_raises_when_no_candidate_has_pip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base = tmp_path / "base"
+    base_bin = base / "bin"
+    base_bin.mkdir(parents=True)
+    candidate = base_bin / f"python{sys.version_info.major}.{sys.version_info.minor}"
+    candidate.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    candidate.chmod(0o755)
+    (base_bin / "python3").symlink_to(candidate)
+    (base_bin / "python").symlink_to(candidate)
+    venv_python = tmp_path / "venv" / "bin" / "python"
+    venv_python.parent.mkdir(parents=True)
+    venv_python.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    venv_python.chmod(0o755)
+    monkeypatch.setattr(sys, "executable", str(venv_python))
+    monkeypatch.setattr(sys, "base_prefix", str(base))
+    monkeypatch.setattr(cpu_runtime.importlib.util, "find_spec", lambda name: None)
+    probes: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        probes.append(cmd)
+        return SimpleNamespace(returncode=1)
+
+    monkeypatch.setattr(cpu_runtime.subprocess, "run", fake_run)
+    with pytest.raises(RuntimeError, match="No Python interpreter with pip was found"):
+        cpu_runtime._resolve_pip_python()
+    assert len(probes) == 1
+
+
+def test_install_worker_uses_resolved_pip_python_for_pip_commands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings = _settings(tmp_path)
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    pip_python = tmp_path / "base" / "bin" / "python3.12"
+    resolved: list[Path] = []
+
+    def fake_resolve() -> Path:
+        resolved.append(pip_python)
+        return pip_python
+
+    monkeypatch.setattr(cpu_runtime, "_resolve_pip_python", fake_resolve)
+    commands: list[list[str]] = []
+
+    def fake_run(
+        cmd,
+        *,
+        env,
+        state,
+        key,
+        log_path,
+        monitor_dir=None,
+        base_progress=0.0,
+        span_progress=0.0,
+        expected_bytes=0,
+        progress_note="",
+    ):
+        commands.append(cmd)
+        if "download" in cmd:
+            if monitor_dir is not None:
+                monitor_dir.mkdir(parents=True, exist_ok=True)
+                (monitor_dir / "wheel.whl").write_bytes(b"x")
+        elif "install" in cmd:
+            target = Path(cmd[cmd.index("--target") + 1])
+            target.mkdir(parents=True, exist_ok=True)
+            for package in cpu_runtime._REQUIRED_PACKAGES:
+                (target / package).mkdir(exist_ok=True)
+        else:
+            raise AssertionError(f"unexpected command: {cmd}")
+
+    monkeypatch.setattr(cpu_runtime, "_run_cancellable", fake_run)
+    monkeypatch.setattr(cpu_runtime, "_verify_target", lambda target: {"ok": True})
+    monkeypatch.setattr(cpu_runtime, "_check_disk_space", lambda root: None)
+    cpu_runtime.start_cpu_runtime_install(settings)
+    status = _wait_status(settings, "ready")
+    assert status["ready"] is True
+    assert len(resolved) == 1
+    assert len(commands) == 2
+    download = next(cmd for cmd in commands if "download" in cmd)
+    install = next(cmd for cmd in commands if "install" in cmd)
+    assert download[0] == str(pip_python)
+    assert install[0] == str(pip_python)
+    assert download[1:4] == ["-m", "pip", "download"]
+    assert install[1:4] == ["-m", "pip", "install"]
+
+
 def test_manifest_is_hash_pinned_and_packaged() -> None:
     manifest = cpu_runtime.MANIFEST_PATH
     text = manifest.read_text(encoding="utf-8")

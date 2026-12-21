@@ -13,6 +13,7 @@ from __future__ import annotations
 import errno
 import hashlib
 import importlib
+import importlib.util
 import json
 import os
 import shutil
@@ -432,6 +433,51 @@ def _check_disk_space(root: Path) -> None:
         )
 
 
+def _resolve_pip_python() -> Path:
+    if importlib.util.find_spec("pip") is not None:
+        return Path(sys.executable)
+    base_bin = Path(sys.base_prefix) / "bin"
+    major, minor = sys.version_info[:2]
+    candidates = (
+        base_bin / f"python{major}.{minor}",
+        base_bin / "python3",
+        base_bin / "python",
+    )
+    executable = Path(sys.executable)
+    executable_path = os.path.abspath(str(executable))
+    seen: set[Path] = set()
+    env = dict(os.environ)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    for candidate in candidates:
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            resolved = candidate
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        if os.path.abspath(str(candidate)) == executable_path:
+            continue
+        try:
+            proc = subprocess.run(
+                [str(candidate), "-m", "pip", "--version"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+                stdin=subprocess.DEVNULL,
+                env=env,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if proc.returncode == 0:
+            return candidate
+    raise RuntimeError(
+        "No Python interpreter with pip was found in the current environment "
+        "or its base prefix. Install pip in the active Python environment and retry."
+    )
+
+
 def _pip_download_command(python: Path, wheel_dir: Path, manifest: Path) -> list[str]:
     return [
         str(python), "-m", "pip", "download",
@@ -841,6 +887,7 @@ def _worker(
             }
         )
         log = staging / "install.log"
+        pip_python = _resolve_pip_python()
         _set_phase(
             state,
             "downloading",
@@ -850,7 +897,7 @@ def _worker(
             downloaded=0,
         )
         _run_cancellable(
-            _pip_download_command(Path(sys.executable), wheel_dir, snapshot.manifest_path),
+            _pip_download_command(pip_python, wheel_dir, snapshot.manifest_path),
             env=env,
             state=state,
             key=key,
@@ -870,7 +917,7 @@ def _worker(
         )
         _run_cancellable(
             _pip_install_command(
-                Path(sys.executable), wheel_dir, snapshot.manifest_path, target
+                pip_python, wheel_dir, snapshot.manifest_path, target
             ),
             env=env,
             state=state,
