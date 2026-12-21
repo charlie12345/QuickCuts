@@ -113,17 +113,29 @@ export default function App({ engineService, clipService, backendStatus: backend
   const abortRef = useRef<AbortController | null>(null);
   const detectedRef = useRef(false);
   const currentJobIdRef = useRef<string | null>(null);
+  const [canBackground, setCanBackground] = useState(false);
+  const historyVersion = useRef(0);
 
   const refreshHistory = useCallback(async () => {
     const service = realClipServiceRef.current;
     if (!service.listJobs) return;
+    const version = ++historyVersion.current;
     try {
       const jobs = await service.listJobs();
-      setRecentJobs(jobs);
+      if (version === historyVersion.current) setRecentJobs(jobs);
     } catch {
       // History is optional; keep the current list if the backend is unavailable.
     }
   }, []);
+
+  const handleJobAction = useCallback(async (job: PastJob, action: 'cancel' | 'retry') => {
+    const response = await apiFetch(`/jobs/${encodeURIComponent(job.id)}/${action}`, { method: 'POST' });
+    await refreshHistory();
+    if (!response.ok) {
+      const body = await response.json().catch(() => null);
+      throw new Error(body?.detail || `Could not ${action} job (${response.status})`);
+    }
+  }, [refreshHistory]);
 
   const refreshBackendStatus = useCallback(async () => {
     if (backendStatusProp !== undefined) return;
@@ -135,10 +147,30 @@ export default function App({ engineService, clipService, backendStatus: backend
     void refreshBackendStatus();
   }, [refreshBackendStatus]);
 
+  const hasActiveJobs = recentJobs.some(job => job.status === 'queued' || job.status === 'running');
   useEffect(() => {
-    if (!backendStatus?.reachable) return;
+    if (!backendStatus?.reachable || step !== 'import') return;
     void refreshHistory();
-  }, [backendStatus?.reachable, refreshHistory]);
+    window.addEventListener('focus', refreshHistory);
+    return () => window.removeEventListener('focus', refreshHistory);
+  }, [backendStatus?.reachable, refreshHistory, step]);
+
+  useEffect(() => {
+    if (!backendStatus?.reachable || step !== 'import') return;
+    let stopped = false;
+    let timer: number;
+    const schedule = () => {
+      timer = window.setTimeout(async () => {
+        if (!document.hidden) await refreshHistory();
+        if (!stopped) schedule();
+      }, hasActiveJobs ? 2000 : 15000);
+    };
+    schedule();
+    return () => {
+      stopped = true;
+      window.clearTimeout(timer);
+    };
+  }, [backendStatus?.reachable, hasActiveJobs, refreshHistory, step]);
 
   useEffect(() => {
     if (!engines.drawerOpen) return;
@@ -169,7 +201,7 @@ export default function App({ engineService, clipService, backendStatus: backend
 
   useEffect(() => {
     return () => {
-      abortRef.current?.abort();
+      abortRef.current?.abort('detach');
     };
   }, []);
 
@@ -292,12 +324,14 @@ export default function App({ engineService, clipService, backendStatus: backend
     abortRef.current = controller;
 
     setStep('processing');
+    setCanBackground(false);
     setProgress({ percent: 0, stageIndex: 0, foundCount: 0, etaSec: 9 });
 
     const service = isDemo ? demoClipServiceRef.current : realClipServiceRef.current;
     const request = isDemo
       ? { source, settings, count, sourceKind: 'demo' as const }
-      : { source, settings, count, file: sourceFile ?? undefined, sourceKind: 'real' as const };
+      : { source, settings, count, file: sourceFile ?? undefined, sourceKind: 'real' as const,
+          onUploaded: () => setCanBackground(true) };
 
     service
       .process(request, setProgress, controller.signal)
@@ -311,9 +345,9 @@ export default function App({ engineService, clipService, backendStatus: backend
         setActiveShortId(result[0]?.id ?? null);
         setProgress(null);
         setStep('results');
-        void refreshHistory();
       })
       .catch((error: unknown) => {
+        if (controller.signal.aborted) return;
         if (error instanceof DOMException && error.name === 'AbortError') {
           setProgress(null);
           setStep('import');
@@ -327,7 +361,7 @@ export default function App({ engineService, clipService, backendStatus: backend
             : 'Something went wrong while finding shorts. Try again.';
         showToast(message);
       });
-  }, [backendStatus?.reachable, engines, enginesReady, cpuRuntimeMissing, refreshHistory, settings, showToast, source, sourceFile]);
+  }, [backendStatus?.reachable, engines, enginesReady, cpuRuntimeMissing, settings, showToast, source, sourceFile]);
 
   const cancelProcessing = useCallback(() => {
     abortRef.current?.abort();
@@ -511,7 +545,10 @@ export default function App({ engineService, clipService, backendStatus: backend
   const handleDeleteJob = useCallback(
     (job: PastJob) => {
       const service = realClipServiceRef.current;
-      const remove = () => setRecentJobs((prev) => prev.filter((item) => item.id !== job.id));
+      const remove = () => {
+        historyVersion.current++;
+        setRecentJobs((prev) => prev.filter((item) => item.id !== job.id));
+      };
       if (service.deleteJob) {
         void service.deleteJob(job.id).then(remove).catch(() => {
           showToast('Could not delete that job. Try again.');
@@ -539,10 +576,9 @@ export default function App({ engineService, clipService, backendStatus: backend
   }, [engines, refreshBackendStatus]);
 
   const handleNewClip = useCallback(() => {
-    abortRef.current?.abort();
+    abortRef.current?.abort('detach');
     abortRef.current = null;
     currentJobIdRef.current = null;
-    void refreshHistory();
     setSource((prev) => {
       revokeUrl(prev?.objectUrl);
       return null;
@@ -556,7 +592,7 @@ export default function App({ engineService, clipService, backendStatus: backend
     setLastDeleted(null);
     setToast(null);
     setStep('import');
-  }, [refreshHistory]);
+  }, []);
 
   const missingEngineNames = engines.summary.missing.map((id) => ENGINE_NAMES[id]);
   if (cpuRuntimeMissing) missingEngineNames.push('CPU runtime');
@@ -607,6 +643,7 @@ export default function App({ engineService, clipService, backendStatus: backend
             onOpenEngines={() => engines.setDrawerOpen(true)}
             recentJobs={recentJobs}
             onOpenJob={handleOpenJob}
+            onJobAction={handleJobAction}
             onDeleteJob={handleDeleteJob}
           />
         ) : null}
@@ -623,6 +660,7 @@ export default function App({ engineService, clipService, backendStatus: backend
             )}
             progress={progress}
             onCancel={cancelProcessing}
+            onBackground={canBackground ? handleNewClip : undefined}
           />
         ) : null}
 

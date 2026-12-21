@@ -95,6 +95,9 @@ export interface CaptionStyle {
 
 export interface PastJob {
   id: string;
+  status: 'queued' | 'running' | 'done' | 'error' | 'cancelled';
+  progress?: { percent?: number; etaSec?: number | null };
+  error?: string;
   sourceName: string;
   createdAt: string;
   settings: EditorSettings;
@@ -107,6 +110,7 @@ export interface ProcessRequest {
   count: number;
   file?: File;
   sourceKind?: 'demo' | 'real';
+  onUploaded?: () => void;
 }
 
 export interface BackendStatus {

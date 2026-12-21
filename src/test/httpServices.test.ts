@@ -465,6 +465,17 @@ describe('HttpClipService', () => {
     expect(svc.lastJobId).toBe('job-zero');
     expect(events.at(-1)).toMatchObject({ percent: 100, stageIndex: 3, foundCount: 0, etaSec: 0 });
   });
+  it('leaves the uploaded job running when the view detaches', async () => {
+    vi.mocked(fetch).mockResolvedValue(jsonResponse({ jobId: 'background' }));
+    const controller = new AbortController();
+    const service = new HttpClipService();
+    const pending = service.process(makeRequest(), vi.fn(), controller.signal);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(service.lastJobId).toBe('background');
+    controller.abort('detach');
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+    expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).endsWith('/cancel'))).toBe(false);
+  });
 });
 
 describe('normalizeVideoUrl', () => {
@@ -499,7 +510,7 @@ describe('fetchBackendStatus', () => {
 });
 
 describe('HttpClipService history', () => {
-  it('lists completed jobs with normalized shorts and settings', async () => {
+  it('keeps unfinished jobs alongside completed jobs with normalized results', async () => {
     vi.mocked(fetch).mockResolvedValue(
       jsonResponse({
         jobs: [
@@ -523,7 +534,8 @@ describe('HttpClipService history', () => {
               },
             ],
           },
-          { id: 'running', status: 'running', shorts: [] },
+          { id: 'running', status: 'running', progress: { percent: 38, etaSec: 20 }, shorts: [] },
+          { id: 'failed', status: 'error', error: 'Encoding failed' },
         ],
       }),
     );
@@ -532,7 +544,8 @@ describe('HttpClipService history', () => {
     const jobs = await svc.listJobs();
 
     expect(fetch).toHaveBeenCalledWith('/api/jobs', undefined);
-    expect(jobs).toHaveLength(1);
+    expect(jobs[1]).toMatchObject({ status: 'running', progress: { percent: 38, etaSec: 20 } });
+    expect(jobs[2]).toMatchObject({ status: 'error', error: 'Encoding failed' });
     expect(jobs[0]).toMatchObject({
       id: 'job-9',
       sourceName: 'podcast.mp4',

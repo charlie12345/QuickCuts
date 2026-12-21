@@ -71,6 +71,8 @@ This builds the frontend, bundles a Python runtime and the locked core backend d
 - `GET /api/transcription/status` — CPU and ROCm Whisper backend availability.
 - `GET /api/settings` and `PUT /api/settings` — persisted encoder, transcription backend, model, and fallback choices.
 - `GET /api/storage` and `POST /api/storage/cleanup` — real disk usage and safe cache cleanup.
+- `GET /api/jobs` — Jobs on the import screen shows progress and results across browsers. After upload, choose **Run in background** or close the tab. **Cancel** stops processing.
+- `POST /api/jobs/{jobId}/retry` — retry a failed or cancelled job using the saved upload and settings. Jobs interrupted by a server restart can be retried from the beginning.
 - `POST /api/jobs` — multipart upload (`file` + `settings` JSON) returning `{ jobId }`.
 - `GET /api/jobs/{jobId}` — status, progress detail, and rendered shorts.
 - `POST /api/jobs/{jobId}/cancel`, `DELETE /api/jobs/{jobId}`, `DELETE /api/jobs/{jobId}/shorts/{shortId}`, `POST /api/jobs/{jobId}/shorts/{shortId}/restore`.

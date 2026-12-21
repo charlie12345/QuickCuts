@@ -9,6 +9,7 @@ export interface ProcessingScreenProps {
   count: number;
   progress: ProcessProgress;
   onCancel: () => void;
+  onBackground?: () => void;
 }
 
 const STAGES = [
@@ -18,7 +19,7 @@ const STAGES = [
   { name: 'Render 9:16', sub: 'vertical', icon: Check },
 ];
 
-export function ProcessingScreen({ sourceName, settings, count, progress, onCancel }: ProcessingScreenProps) {
+export function ProcessingScreen({ sourceName, settings, count, progress, onCancel, onBackground }: ProcessingScreenProps) {
   const styleName = CAPTION_STYLES.find((style) => style.id === settings.styleId)?.name ?? 'Bold Pop';
 
   return (
@@ -94,6 +95,11 @@ export function ProcessingScreen({ sourceName, settings, count, progress, onCanc
               ? `${count} shorts found`
               : `${progress.foundCount} of ${count} shorts found`}
           </p>
+          {onBackground && (
+            <button type="button" className="btn btn-ghost" onClick={onBackground}>
+              Run in background
+            </button>
+          )}
           <button type="button" className="btn btn-ghost" onClick={onCancel}>
             <X size={15} aria-hidden="true" />
             Cancel
