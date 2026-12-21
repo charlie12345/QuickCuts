@@ -170,6 +170,9 @@ def run_pipeline(
             )
             _check_cancel(cancel)
             tracks = faces.link_tracks(detections)
+            tracks = speakers._filter_spurious_tracks(
+                tracks, moment.end - moment.start, 5.0
+            )
             audio_env = speakers.audio_envelope(
                 source_path, moment.start, moment.end, settings, cancel=cancel
             )

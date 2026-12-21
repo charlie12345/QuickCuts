@@ -139,11 +139,34 @@ class _Detector:
             except Exception:
                 pass
         if self._haar is not None:
-            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            scale = 1.0
+            detect_frame = frame
+            longest = max(w, h)
+            if longest > 960:
+                scale = 960.0 / float(longest)
+                detect_frame = cv2.resize(
+                    frame,
+                    (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+                    interpolation=cv2.INTER_AREA,
+                )
+            gray = cv2.cvtColor(detect_frame, cv2.COLOR_BGR2GRAY)
+            dh, dw = gray.shape[:2]
+            min_side = max(24, int(round(0.04 * min(dw, dh))))
             rects = self._haar.detectMultiScale(
-                gray, scaleFactor=1.1, minNeighbors=5, minSize=(24, 24)
+                gray,
+                scaleFactor=1.1,
+                minNeighbors=7,
+                minSize=(min_side, min_side),
             )
-            return [(float(x), float(y), float(fw), float(fh)) for x, y, fw, fh in rects]
+            return [
+                (
+                    float(x) / scale,
+                    float(y) / scale,
+                    float(fw) / scale,
+                    float(fh) / scale,
+                )
+                for x, y, fw, fh in rects
+            ]
         return []
 
 
@@ -202,7 +225,7 @@ def detect_faces(
         if detector is None:
             detector = _Detector(settings, w, h)
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        min_face_side = max(24.0, 0.02 * min(w, h))
+        min_face_side = max(24.0, 0.03 * min(w, h))
         for bbox in detector.detect(frame):
             x, y, fw, fh = bbox
             x = max(0.0, min(float(w), x))
@@ -210,6 +233,9 @@ def detect_faces(
             fw = max(0.0, min(float(w) - x, fw))
             fh = max(0.0, min(float(h) - y, fh))
             if fw < min_face_side or fh < min_face_side:
+                continue
+            aspect_ratio = fw / fh
+            if aspect_ratio < 0.45 or aspect_ratio > 2.0:
                 continue
             mouth = _mouth_activity(prev_gray, gray, (x, y, fw, fh))
             detections.append(

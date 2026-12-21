@@ -31,7 +31,7 @@ MAX_HEIGHT_SPEED_PX_PER_SEC = 120.0
 CENTER_DEADBAND_FRAC = 0.015
 HEIGHT_DEADBAND_FRAC = 0.015
 FACE_HEIGHT_FACTOR = 2.6
-FACE_TOP_FRACTION = 0.40
+FACE_TOP_FRACTION = 0.44
 
 
 @dataclass
@@ -163,6 +163,7 @@ def active_speaker_series(
     else:
         audio = np.zeros(n, dtype=np.float64)
 
+    tracks = _filter_spurious_tracks(tracks, duration, sample_fps)
     mouth_series = {track.track_id: _track_mouth_series(track, times) for track in tracks}
     window = max(2, int(round(SPEAKER_WINDOW_SEC * sample_fps)))
     speech_threshold = 0.02
@@ -242,6 +243,53 @@ def _min_crop_height(src_w: float, src_h: float) -> float:
     return min(src_h, max(96.0, min(src_w, src_h) * 0.15))
 
 
+def _median_face_area(track: FaceTrack) -> float:
+    if not track.samples:
+        return 0.0
+    return float(np.median([s.w * s.h for s in track.samples]))
+
+
+def _filter_spurious_tracks(
+    tracks: list[FaceTrack], duration: float, sample_fps: float
+) -> list[FaceTrack]:
+    """Drop brief, tiny outlier tracks when a dominant persistent face exists.
+
+    A single speaker can pick up transient false positives on a collar, neck
+    shadow, or background clutter.  Those tracks must not shrink the crop,
+    steal active-speaker focus, or trigger a split screen.  Real secondary or
+    picture-in-picture speakers persist for most of the clip and are kept.
+    """
+    if len(tracks) < 2:
+        return tracks
+    expected_samples = max(1.0, duration * max(0.0, sample_fps) + 1.0)
+    persistent = [
+        track
+        for track in tracks
+        if len(track.samples) >= 10 or len(track.samples) >= 0.4 * expected_samples
+    ]
+    if not persistent:
+        return tracks
+    dominant = max(
+        persistent,
+        key=lambda track: (_median_face_area(track), len(track.samples)),
+    )
+    dominant_count = len(dominant.samples)
+    dominant_area = _median_face_area(dominant)
+    if dominant_count <= 0 or dominant_area <= 0:
+        return tracks
+    kept: list[FaceTrack] = []
+    for track in tracks:
+        if track.track_id == dominant.track_id:
+            kept.append(track)
+            continue
+        brief = len(track.samples) < 0.15 * dominant_count
+        tiny = _median_face_area(track) < 0.20 * dominant_area
+        if brief and tiny:
+            continue
+        kept.append(track)
+    return kept
+
+
 def _fit_ratio_aspect(
     src_w: float, src_h: float, crop_h: float, aspect: float
 ) -> tuple[float, float]:
@@ -316,11 +364,12 @@ def _face_target_avoiding_others(
     """
     desired_h = _clamp(face.h * FACE_HEIGHT_FACTOR, min_crop_h, src_h)
     # Keep the target face comfortably inside the crop, but allow zooming in
-    # enough to exclude nearby faces.
+    # enough to exclude nearby faces without collapsing onto a tiny patch.
     min_h = max(
         48.0,
-        min(desired_h, face.h * 1.35),
-        min(desired_h, face.w * 1.1 / aspect),
+        min(desired_h, _min_crop_height(src_w, src_h)),
+        min(desired_h, face.h * 1.6),
+        min(desired_h, face.w * 1.15 / aspect),
     )
     h = desired_h
     while True:
@@ -491,6 +540,7 @@ def build_crop_trajectory(
     if not smart:
         return [(t, CropRect(center.x, center.y, center.w, center.h)) for t in times]
 
+    tracks = _filter_spurious_tracks(tracks, duration, sample_fps)
     tracks = _stabilize_tracks(tracks)
     by_id = {track.track_id: track for track in tracks}
     state: tuple[float, float, float] | None = None
@@ -676,6 +726,7 @@ def build_layout_trajectory(
     times = [start + t for t in _sample_times(duration, sample_fps)]
     if times and times[-1] < end - 1e-9:
         times.append(end)
+    tracks = _filter_spurious_tracks(tracks, duration, sample_fps)
     if single_trajectory is None:
         single_trajectory = build_crop_trajectory(
             tracks,

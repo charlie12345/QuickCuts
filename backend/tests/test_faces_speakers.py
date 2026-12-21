@@ -138,7 +138,7 @@ def test_crop_centers_active_face_and_clamps():
         assert math.isclose(rect.w / rect.h, 9 / 16, rel_tol=1e-6)
         assert abs(rect.h - 624.0) < 2.0
         assert abs((rect.x + rect.w / 2) - face_cx) < 2.0
-        assert abs((face_cy - rect.y) - 0.40 * rect.h) < 2.0
+        assert abs((face_cy - rect.y) - speakers.FACE_TOP_FRACTION * rect.h) < 2.0
         assert rect.x >= -1e-6
         assert rect.y >= -1e-6
         assert rect.x + rect.w <= info.width + 1e-6
@@ -875,3 +875,76 @@ def test_yunet_detector_downscales_large_frames_and_maps_boxes_back():
     assert y == pytest.approx(50.0)
     assert w == pytest.approx(200.0)
     assert h == pytest.approx(240.0)
+
+
+def test_haar_detector_downscales_4k_frames_and_maps_boxes_back():
+    captured: dict[str, object] = {}
+
+    class FakeHaar:
+        def detectMultiScale(self, gray, *, scaleFactor, minNeighbors, minSize):
+            captured["shape"] = gray.shape
+            captured["minNeighbors"] = minNeighbors
+            captured["minSize"] = minSize
+            assert max(gray.shape[:2]) <= 960
+            return [(100, 50, 80, 90)]
+
+    detector = object.__new__(faces._Detector)
+    detector._yunet = None
+    detector._haar = FakeHaar()
+    frame = np.zeros((2160, 3840, 3), dtype=np.uint8)
+    boxes = detector.detect(frame)
+    assert captured["shape"] == (540, 960)
+    assert captured["minNeighbors"] == 7
+    assert len(boxes) == 1
+    x, y, w, h = boxes[0]
+    assert x == pytest.approx(400.0)
+    assert y == pytest.approx(200.0)
+    assert w == pytest.approx(320.0)
+    assert h == pytest.approx(360.0)
+
+
+def test_spurious_brief_lower_frame_noise_does_not_shrink_crop_or_split():
+    info = VideoInfo(duration_sec=10.0, width=3840, height=2160, fps=60.0, has_audio=True)
+    main = _static_track(1, 1600, 300, 420, 480, 10.0, 5.0)
+    # Brief tiny collar/lower-frame false positive (3 frames out of 51).
+    noise = FaceTrack(
+        track_id=2,
+        samples=[
+            _det(2.0, 1720, 1100, 90, 90, mouth=0.9),
+            _det(2.2, 1725, 1110, 90, 90, mouth=0.9),
+            _det(2.4, 1720, 1105, 90, 90, mouth=0.9),
+        ],
+    )
+    active = [2 if 10 <= i <= 12 else 1 for i in range(51)]
+
+    traj = speakers.build_crop_trajectory([main, noise], active, info, start=0.0, end=10.0, sample_fps=5.0)
+    layouts = speakers.build_layout_trajectory(
+        [main, noise], active, info, start=0.0, end=10.0, sample_fps=5.0, single_trajectory=traj
+    )
+
+    assert all(layout.mode == "single" for _t, layout in layouts)
+    face_cx = 1600 + 210.0
+    face_cy = 300 + 240.0
+    for _t, rect in traj:
+        assert rect.h >= 1200.0
+        assert abs((rect.x + rect.w / 2.0) - face_cx) < 10.0
+        assert abs((face_cy - rect.y) - speakers.FACE_TOP_FRACTION * rect.h) < 10.0
+
+
+def test_vertical_framing_centers_face_not_neck():
+    assert speakers.FACE_TOP_FRACTION == pytest.approx(0.44)
+    info = VideoInfo(duration_sec=4.0, width=3840, height=2160, fps=30.0, has_audio=True)
+    track = _static_track(1, 1600, 500, 420, 480, 2.0, 5.0)
+    active = [1] * 11
+
+    traj = speakers.build_crop_trajectory(
+        [track], active, info, start=0.0, end=2.0, sample_fps=5.0
+    )
+
+    assert traj
+    face_cy = 500 + 240.0
+    for _t, rect in traj:
+        assert abs((face_cy - rect.y) - 0.44 * rect.h) < 2.0
+        # Face center sits above the crop midpoint, leaving headroom and
+        # keeping the neck/shoulders in the lower part of the frame.
+        assert face_cy < rect.y + rect.h / 2.0
