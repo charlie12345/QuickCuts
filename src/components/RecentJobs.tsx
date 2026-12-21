@@ -1,4 +1,5 @@
-import { ArrowRight, Film, Trash2 } from 'lucide-react';
+import { useState } from 'react';
+import { ArrowRight, Film, RotateCcw, Trash2, X } from 'lucide-react';
 import type { PastJob } from '../types';
 import '../styles/recent.css';
 
@@ -6,74 +7,145 @@ export interface RecentJobsProps {
   jobs: PastJob[];
   onOpen: (job: PastJob) => void;
   onDelete: (job: PastJob) => void;
+  onJobAction?: (job: PastJob, action: 'cancel' | 'retry') => Promise<void>;
 }
+
+const statusLabels = {
+  queued: 'Queued',
+  running: 'Running',
+  done: 'Completed',
+  error: 'Failed',
+  cancelled: 'Cancelled',
+};
 
 function formatWhen(iso: string): string {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return '';
-  return date.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  return date.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
 }
 
-export function RecentJobs({ jobs, onOpen, onDelete }: RecentJobsProps) {
-  if (jobs.length === 0) return null;
+function JobProgress({ job }: { job: PastJob }) {
+  const { percent, etaSec } = job.progress ?? {};
+  const value = percent == null ? null : Math.min(100, Math.max(0, Math.round(percent)));
+  return (
+    <div className="recent-progress">
+      <div
+        className={`progress-track${value == null ? ' is-indeterminate' : ''}`}
+        role="progressbar"
+        aria-label={`Progress for ${job.sourceName}`}
+        aria-valuenow={value ?? undefined}
+        aria-valuemin={0}
+        aria-valuemax={100}
+      >
+        <div className="progress-fill" style={value == null ? undefined : { width: `${value}%` }} />
+      </div>
+      {value != null && <strong>{value}%</strong>}
+      {etaSec != null && etaSec > 0 && <span>About {Math.ceil(etaSec)}s left</span>}
+    </div>
+  );
+}
+
+type JobRowProps = Omit<RecentJobsProps, 'jobs'> & { job: PastJob };
+
+function JobRow({ job, onOpen, onDelete, onJobAction }: JobRowProps) {
+  const [pending, setPending] = useState(false);
+  const [actionError, setActionError] = useState('');
+  const active = job.status === 'queued' || job.status === 'running';
+  const completed = job.status === 'done';
+  const first = completed ? job.shorts[0] : undefined;
+  const when = formatWhen(job.createdAt);
+  const action = active ? 'Cancel' : 'Retry';
+
+  async function handleAction() {
+    if (!onJobAction) return;
+    setPending(true);
+    setActionError('');
+    try {
+      await onJobAction(job, active ? 'cancel' : 'retry');
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : `${action} failed. Please try again.`);
+    } finally {
+      setPending(false);
+    }
+  }
 
   return (
-    <section className="panel recent-panel" aria-label="Recent clips">
+    <article className="recent-card" aria-label={job.sourceName}>
+      <div className="recent-thumb" aria-hidden="true" style={{ background: first?.gradient }}>
+        {first ? <span>{first.captionLines[0]?.text ?? first.title}</span> : <Film size={18} />}
+      </div>
+      <div className="recent-meta">
+        <div className="recent-heading">
+          <h3 className="recent-name" title={job.sourceName}>{job.sourceName}</h3>
+          <span className={`recent-status is-${job.status}`}>{statusLabels[job.status]}</span>
+        </div>
+        <p className="recent-sub">
+          {completed && `${job.shorts.length} ${job.shorts.length === 1 ? 'clip' : 'clips'} · `}
+          {job.settings.lengthSec}s{when && ` · ${when}`}
+        </p>
+        {first && <p className="recent-first">{first.title}</p>}
+        {active && <JobProgress job={job} />}
+        {job.status === 'error' && job.error && <p className="recent-error">{job.error}</p>}
+        {actionError && <p className="recent-error" role="alert">{actionError}</p>}
+      </div>
+      <div className="recent-actions">
+        {first && (
+          <button
+            type="button"
+            className="btn btn-sm btn-ghost recent-open"
+            aria-label={`Open ${job.sourceName}`}
+            onClick={() => onOpen(job)}
+          >
+            Open <ArrowRight size={14} aria-hidden="true" />
+          </button>
+        )}
+        {!completed && onJobAction && (
+          <button
+            type="button"
+            className="btn btn-sm btn-ghost"
+            aria-label={`${action} job ${job.sourceName}`}
+            disabled={pending}
+            onClick={handleAction}
+          >
+            {active ? <X size={14} aria-hidden="true" /> : <RotateCcw size={14} aria-hidden="true" />}
+            {pending ? (active ? 'Cancelling…' : 'Retrying…') : action}
+          </button>
+        )}
+        {!active && (
+          <button
+            type="button"
+            className="icon-btn icon-btn-danger"
+            aria-label={`Delete job ${job.sourceName}`}
+            disabled={pending}
+            onClick={() => onDelete(job)}
+          >
+            <Trash2 size={14} aria-hidden="true" />
+          </button>
+        )}
+      </div>
+    </article>
+  );
+}
+
+export function RecentJobs({ jobs, ...actions }: RecentJobsProps) {
+  return (
+    <section className="panel import-panel recent-panel" aria-label="Jobs">
       <div className="section-head">
-        <h2 className="section-title">Recent clips</h2>
-        <span className="section-hint">Pick up where you left off</span>
+        <h2 className="section-title">Jobs</h2>
+        <span className="section-hint">You can close this tab and come back later.</span>
       </div>
-      <div className="recent-grid">
-        {jobs.map((job) => {
-          const first = job.shorts[0];
-          const when = formatWhen(job.createdAt);
-          return (
-            <article key={job.id} className="recent-card">
-              <button
-                type="button"
-                className="recent-card-open"
-                aria-label={`Open ${job.sourceName}`}
-                onClick={() => onOpen(job)}
-              >
-                <span className="recent-thumbs" aria-hidden="true">
-                  {job.shorts.slice(0, 3).map((short) => (
-                    <span
-                      key={short.id}
-                      className="recent-thumb"
-                      style={{ background: short.gradient }}
-                    >
-                      <span className="recent-thumb-text">
-                        {short.captionLines[0]?.text ?? short.title}
-                      </span>
-                    </span>
-                  ))}
-                </span>
-                <span className="recent-meta">
-                  <span className="recent-name">{job.sourceName}</span>
-                  <span className="recent-sub">
-                    <Film size={12} aria-hidden="true" />
-                    {job.shorts.length} {job.shorts.length === 1 ? 'clip' : 'clips'} ·{' '}
-                    {job.settings.lengthSec}s
-                    {when ? ` · ${when}` : ''}
-                  </span>
-                  {first ? <span className="recent-first">{first.title}</span> : null}
-                </span>
-                <span className="recent-open-icon" aria-hidden="true">
-                  <ArrowRight size={16} />
-                </span>
-              </button>
-              <button
-                type="button"
-                className="icon-btn icon-btn-sm icon-btn-danger recent-delete"
-                aria-label={`Delete job ${job.sourceName}`}
-                onClick={() => onDelete(job)}
-              >
-                <Trash2 size={14} aria-hidden="true" />
-              </button>
-            </article>
-          );
-        })}
-      </div>
+      {jobs.length === 0 ? (
+        <p className="recent-empty">
+          <Film size={18} aria-hidden="true" />
+          No jobs yet. Start a video below to track its progress here.
+        </p>
+      ) : (
+        <div className="recent-list">
+          {jobs.map((job) => (
+            <JobRow key={job.id} job={job} {...actions} />
+          ))}
+        </div>
+      )}
     </section>
   );
 }

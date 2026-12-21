@@ -29,7 +29,7 @@ interface BackendJob {
   sourceName?: string;
   createdAt?: string;
   settings?: Partial<EditorSettings>;
-  status?: 'queued' | 'running' | 'done' | 'error' | 'cancelled';
+  status?: PastJob['status'];
   progress?: BackendProgress;
   shorts?: BackendShort[];
   error?: string;
@@ -130,7 +130,7 @@ export class HttpClipService implements ClipService {
     const data = (await response.json()) as { jobs?: BackendJob[] };
     const jobs: PastJob[] = [];
     for (const job of data.jobs ?? []) {
-      if (!job.id || job.status !== 'done') continue;
+      if (!job.id || !job.status) continue;
       const jobId = job.id;
       const shorts = (job.shorts ?? []).map((short) => ({
         ...short,
@@ -143,9 +143,11 @@ export class HttpClipService implements ClipService {
           short.id,
         ),
       }));
-      if (shorts.length === 0) continue;
       jobs.push({
         id: jobId,
+        status: job.status,
+        progress: job.progress,
+        error: job.error,
         sourceName: job.sourceName || 'Uploaded video',
         createdAt: job.createdAt || new Date().toISOString(),
         settings: normalizeSettings(job.settings),
@@ -248,6 +250,7 @@ export class HttpClipService implements ClipService {
       if (!created.jobId) throw new Error('Backend did not return a jobId');
       jobId = created.jobId;
       this.lastJobId = jobId;
+      if (!controller.signal.aborted) request.onUploaded?.();
 
       for (;;) {
         await sleep(POLL_MS, controller.signal);
@@ -297,7 +300,7 @@ export class HttpClipService implements ClipService {
     } catch (error) {
       cleanup();
       if (controller.signal.aborted || (error instanceof DOMException && error.name === 'AbortError')) {
-        if (jobId) {
+        if (jobId && signal?.aborted && signal.reason !== 'detach') {
           void apiFetch(`/jobs/${encodeURIComponent(jobId)}/cancel`, { method: 'POST' }).catch(() => {});
         }
         throw abortError('Processing cancelled');

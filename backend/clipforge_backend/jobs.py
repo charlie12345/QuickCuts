@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import re
 import shutil
+import stat
 import threading
 import time
 import uuid
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -16,6 +19,8 @@ from typing import BinaryIO
 
 from .config import Settings
 from .errors import CancelledError
+
+_logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -66,13 +71,13 @@ def _is_within(path: Path, root: Path) -> bool:
     try:
         path.resolve().relative_to(root.resolve())
         return True
-    except (OSError, ValueError):
+    except (OSError, RuntimeError, ValueError):
         return False
 
 
 def _safe_child(root: Path, name: str) -> Path | None:
     """Return a direct child of root, rejecting traversal and symlinks."""
-    if not name or Path(name).name != name or name in (".", ".."):
+    if not name or "\x00" in name or Path(name).name != name or name in (".", ".."):
         return None
     candidate = root / name
     try:
@@ -110,6 +115,20 @@ def _read_owner_marker(work_dir: Path) -> dict | None:
     return data
 
 
+def _remove_intermediate_audio(state: _JobState) -> None:
+    # Older versions extracted audio to source.wav, which can itself be an upload.
+    if state.work_dir.parent.is_symlink() or state.work_dir.is_symlink():
+        return
+    names = [f"{state.source_path.name}.wav"]
+    if state.source_path.name != "source.wav" and state.source_path.is_file():
+        names.append("source.wav")
+    for name in names:
+        path = state.work_dir / name
+        if not path.is_symlink():
+            with suppress(OSError):
+                path.unlink(missing_ok=True)
+
+
 class JobStore:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
@@ -121,8 +140,10 @@ class JobStore:
     def _meta_path(self, work_dir: Path) -> Path:
         return work_dir / _JOB_META_FILE
 
-    def _persist(self, state: _JobState) -> None:
-        """Write job metadata atomically so completed jobs survive restarts."""
+    def _persist(self, state: _JobState) -> bool:
+        """Atomically checkpoint the current attempt without following stale links."""
+        if state.work_dir.parent.is_symlink() or state.work_dir.is_symlink():
+            return False
         meta = {
             "id": state.id,
             "sourceName": state.source_name,
@@ -133,9 +154,9 @@ class JobStore:
                 "stageIndex": state.stage_index,
                 "foundCount": state.found_count,
                 "etaSec": state.eta_sec,
-                "detail": dict(state.detail),
+                "detail": state.detail,
             },
-            "settings": dict(state.payload),
+            "settings": state.payload,
             "shorts": [
                 {
                     **{k: v for k, v in short.items() if k != "path"},
@@ -146,34 +167,54 @@ class JobStore:
             "error": state.error,
         }
         path = self._meta_path(state.work_dir)
-        tmp = path.with_suffix(".json.tmp")
+        tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
         try:
-            tmp.write_text(json.dumps(meta), encoding="utf-8")
+            with tmp.open("x", encoding="utf-8") as stream:
+                stream.write(json.dumps(meta))
             tmp.replace(path)
+            return True
         except OSError:
-            try:
+            _logger.exception("Could not save job %s", state.id)
+            with suppress(OSError):
                 tmp.unlink(missing_ok=True)
-            except OSError:
-                pass
+            return False
 
     def _load_job_dir(self, work_dir: Path) -> _JobState | None:
         root = Path(self.settings.work_dir)
         if work_dir.is_symlink() or not _is_within(work_dir, root):
             return None
         meta_path = self._meta_path(work_dir)
-        if meta_path.is_symlink():
+        if meta_path.is_symlink() or not meta_path.is_file():
             return None
         try:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return None
-        if not isinstance(meta, dict) or meta.get("status") != "done":
+        if not isinstance(meta, dict):
+            return None
+        status = meta.get("status")
+        if status not in ("queued", "running", "done", "error", "cancelled"):
             return None
         job_id = meta.get("id")
         if not isinstance(job_id, str) or job_id != work_dir.name:
             return None
+        source_name = meta.get("sourceName")
+        payload = meta.get("settings")
+        # Legacy completed projects can still be viewed without upload settings.
+        # Never adopt an incomplete, unrelated directory for retry.
+        if not isinstance(source_name, str) or not source_name:
+            if status != "done":
+                return None
+            source_name = "upload.mp4"
+        if not isinstance(payload, dict):
+            if status != "done":
+                return None
+            payload = {}
+        raw_shorts = meta.get("shorts", []) if status == "done" else []
+        if not isinstance(raw_shorts, list):
+            return None
         shorts: list[dict] = []
-        for raw in meta.get("shorts") or []:
+        for raw in raw_shorts:
             if not isinstance(raw, dict):
                 continue
             file_name = raw.get("file")
@@ -193,27 +234,32 @@ class JobStore:
                 created_at = work_dir.stat().st_mtime
             except OSError:
                 created_at = time.time()
-        source_name = meta.get("sourceName")
-        if not isinstance(source_name, str) or not source_name:
-            source_name = "upload.mp4"
-        payload = meta.get("settings") if isinstance(meta.get("settings"), dict) else {}
-        source_candidates = [
-            candidate
-            for candidate in sorted(work_dir.glob("source.*"))
-            if not candidate.is_symlink() and candidate.is_file()
-        ]
-        source_path = source_candidates[0] if source_candidates else work_dir / "source.mp4"
+        try:
+            _iso_time(created_at)
+        except (OSError, OverflowError, ValueError):
+            return None
+        if any(
+            not isinstance(progress.get(key, 0), int)
+            for key in ("percent", "stageIndex", "foundCount")
+        ):
+            return None
+        detail = progress.get("detail")
+        error = meta.get("error")
+        # Never guess from source.*: e.g. source.wav may be extracted audio.
+        source_path = work_dir / f"source{_safe_ext(source_name)}"
         return _JobState(
             id=job_id,
             work_dir=work_dir,
             source_path=source_path,
-            payload=dict(payload),
+            payload=payload,
             source_name=source_name,
             created_at=float(created_at),
-            status="done",
-            percent=100,
-            stage_index=5,
-            found_count=int(progress.get("foundCount") or len(shorts)),
+            status=status,
+            percent=100 if status == "done" else progress.get("percent", 0),
+            stage_index=5 if status == "done" else progress.get("stageIndex", 0),
+            found_count=progress.get("foundCount", len(shorts)),
+            detail=detail if isinstance(detail, dict) else {},
+            error=error if status == "error" and isinstance(error, str) else None,
             eta_sec=0,
             shorts=shorts,
             hidden_when_empty=bool(shorts) and all(s.get("deleted") for s in shorts),
@@ -222,12 +268,12 @@ class JobStore:
     # ------------------------------------------------------------------ setup
     def _remove_owned_dir(self, path: Path) -> None:
         root = Path(self.settings.work_dir)
-        if path.is_symlink() or not _is_within(path, root):
+        if root.is_symlink() or path.is_symlink() or not _is_within(path, root):
             return
         shutil.rmtree(path, ignore_errors=True)
 
     def cleanup_stale(self) -> None:
-        """Load completed jobs and remove only verified app-owned leftovers.
+        """Recover job history and remove only verified app-owned leftovers.
 
         Unrelated files, symlinks, malformed jobs, and legacy directories are
         always preserved so a misconfigured work directory cannot destroy user
@@ -251,11 +297,11 @@ class JobStore:
                 owned = _read_owner_marker(child) is not None
                 state = self._load_job_dir(child)
                 if state is not None:
-                    # Keep source uploads so captions can be re-rendered later.
-                    # Drop intermediate audio left by older versions.
-                    for leftover in child.glob("*.wav"):
-                        if leftover.is_file() and not leftover.is_symlink():
-                            leftover.unlink(missing_ok=True)
+                    if state.status in ("queued", "running"):
+                        state.status = "error"
+                        state.error = "Processing was interrupted. Retry to start again."
+                        self._persist(state)
+                    _remove_intermediate_audio(state)
                     with self._lock:
                         self._jobs[state.id] = state
                     continue
@@ -264,7 +310,7 @@ class JobStore:
                     continue
                 meta_path = self._meta_path(child)
                 if meta_path.exists() or meta_path.is_symlink():
-                    # Malformed or non-done metadata: preserve for recovery.
+                    # Malformed metadata: preserve for recovery.
                     continue
                 # Marker-verified incomplete upload with no metadata at all.
                 self._remove_owned_dir(child)
@@ -277,13 +323,13 @@ class JobStore:
         job_id = uuid.uuid4().hex[:12]
         root = Path(self.settings.work_dir)
         work_dir = root / job_id
-        if work_dir.is_symlink() or not _is_within(work_dir, root):
+        if root.is_symlink() or work_dir.is_symlink() or not _is_within(work_dir, root):
             raise OSError("Invalid job directory")
         work_dir.mkdir(parents=True, exist_ok=False)
         source_path = work_dir / f"source{_safe_ext(filename)}"
         try:
             _write_owner_marker(work_dir, job_id)
-            with source_path.open("wb") as out:
+            with source_path.open("xb") as out:
                 shutil.copyfileobj(upload, out)
         except Exception:
             self._remove_owned_dir(work_dir)
@@ -297,91 +343,120 @@ class JobStore:
             source_name=filename or "upload.mp4",
         )
         with self._lock:
-            self._jobs[job_id] = state
-            self._persist(state)
-
-        thread = threading.Thread(
-            target=self._run_job,
-            args=(state,),
-            name=f"quickcuts-job-{job_id}",
-            daemon=True,
-        )
-        state.thread = thread
-        thread.start()
+            self._enqueue(state)
         return job_id
 
-    def _run_job(self, state: _JobState) -> None:
-        from . import pipeline
-
-        # Wait for a concurrency slot while remaining cancellable. The status
-        # stays "queued" until the slot is actually acquired.
-        acquired = False
-        while not state.cancel_event.is_set():
-            if self._semaphore.acquire(timeout=_SLOT_POLL_SEC):
-                acquired = True
-                break
-        if not acquired or state.cancel_event.is_set():
-            if acquired:
-                self._semaphore.release()
-            with self._lock:
-                state.status = "cancelled"
-                state.error = None
-            return
-
+    def _enqueue(self, state: _JobState) -> None:
+        """Publish a fresh attempt and start it under the same store lock."""
+        if not self._persist(state):
+            raise OSError("Could not save the job. Check the project storage.")
+        self._jobs[state.id] = state
+        state.thread = threading.Thread(
+            target=self._run_job,
+            args=(state,),
+            name=f"quickcuts-job-{state.id}",
+            daemon=True,
+        )
         try:
+            state.thread.start()
+        except RuntimeError as exc:
+            state.thread = None
+            state.status = "error"
+            state.error = str(exc)
+            self._persist(state)
+
+    def _check_source(self, state: _JobState) -> None:
+        root = Path(self.settings.work_dir)
+        if (
+            root.is_symlink()
+            or _safe_child(root, state.id) != state.work_dir
+            or _safe_child(state.work_dir, state.source_path.name) != state.source_path
+            or not state.source_path.is_file()
+        ):
+            raise FileNotFoundError("Source video is no longer available")
+
+    def _check_attempt_files(self, state: _JobState) -> None:
+        self._check_source(state)
+        # The pipeline overwrites deterministic output names. A prior attempt
+        # must not redirect those writes to another project or the upload.
+        for path in state.work_dir.iterdir():
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError("The job folder contains an unsafe file.")
+
+    def retry_job(self, job_id: str) -> None:
+        with self._lock:
+            previous = self._jobs[job_id]
+            if previous.status not in ("error", "cancelled"):
+                raise ValueError("Only failed or cancelled jobs can be retried.")
+            if previous.thread is not None:
+                raise ValueError("The previous attempt is still stopping. Try again shortly.")
+            self._check_attempt_files(previous)
+            attempt = _JobState(
+                id=previous.id,
+                work_dir=previous.work_dir,
+                source_path=previous.source_path,
+                source_name=previous.source_name,
+                payload=previous.payload,
+                created_at=previous.created_at,
+            )
+            self._enqueue(attempt)
+
+    def _run_job(self, state: _JobState) -> None:
+        acquired = False
+        error = None
+        try:
+            while not state.cancel_event.is_set():
+                if self._semaphore.acquire(timeout=_SLOT_POLL_SEC):
+                    acquired = True
+                    break
             with self._lock:
                 if state.cancel_event.is_set():
-                    state.status = "cancelled"
-                    state.error = None
                     return
                 state.status = "running"
                 state.started_at = time.monotonic()
+                self._persist(state)
 
-            try:
-                pipeline.run_pipeline(
-                    state.id,
-                    state.source_path,
-                    state.payload,
-                    state.work_dir,
-                    self.settings,
-                    self,
-                    state.cancel_event,
-                )
-            except CancelledError:
-                with self._lock:
-                    state.status = "cancelled"
-                    state.error = None
-            except Exception as exc:  # noqa: BLE001 - report any pipeline failure
-                with self._lock:
+            from . import pipeline
+
+            # A queued job's files may have changed while waiting for a slot.
+            self._check_attempt_files(state)
+            pipeline.run_pipeline(
+                state.id,
+                state.source_path,
+                state.payload,
+                state.work_dir,
+                self.settings,
+                self,
+                state.cancel_event,
+            )
+        except CancelledError:
+            state.cancel_event.set()
+        except Exception as exc:  # noqa: BLE001 - report any pipeline failure
+            error = str(exc) or exc.__class__.__name__
+        finally:
+            if acquired:
+                self._semaphore.release()
+            with self._lock:
+                deleted = self._jobs.get(state.id) is not state
+                if not deleted:
+                    _remove_intermediate_audio(state)
+                    state.thread = None
+                    state.eta_sec = 0
                     if state.cancel_event.is_set():
                         state.status = "cancelled"
-                        state.error = None
-                    else:
+                        state.shorts.clear()
+                    elif error is not None:
                         state.status = "error"
-                        state.error = str(exc) or exc.__class__.__name__
-            else:
-                with self._lock:
-                    if state.cancel_event.is_set():
-                        state.status = "cancelled"
-                        state.error = None
+                        state.error = error
+                        state.shorts.clear()
                     else:
                         state.status = "done"
                         state.percent = 100
                         state.stage_index = 5
-                        state.eta_sec = 0
-                        self._persist(state)
-                for leftover in state.work_dir.glob("*.wav"):
-                    try:
-                        leftover.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-            if state.status in ("error", "cancelled"):
-                with self._lock:
                     self._persist(state)
-        finally:
-            if state.cancel_event.is_set():
+            if deleted:
                 self._remove_owned_dir(state.work_dir)
-            self._semaphore.release()
 
     # ------------------------------------------------------- pipeline updates
     def update_progress(
@@ -395,9 +470,15 @@ class JobStore:
     ) -> None:
         with self._lock:
             state = self._jobs.get(job_id)
-            if state is None:
+            if state is None or state.status != "running":
                 return
             pct = int(max(0, min(100, round(percent))))
+            checkpoint = (
+                pct != state.percent
+                or stage_index != state.stage_index
+                or (found_count is not None and found_count != state.found_count)
+                or detail is not None
+            )
             state.percent = pct
             state.stage_index = int(stage_index)
             if found_count is not None:
@@ -412,14 +493,15 @@ class JobStore:
                 state.eta_sec = max(0, int(math.ceil(remaining)))
             else:
                 state.eta_sec = 0
+            if checkpoint:
+                self._persist(state)
 
     def set_shorts(self, job_id: str, shorts: list[dict]) -> None:
         with self._lock:
             state = self._jobs.get(job_id)
-            if state is None:
+            if state is None or state.status != "running":
                 return
             state.shorts = [dict(short) for short in shorts]
-            self._persist(state)
 
     # ------------------------------------------------------------- public API
     def _public_short(self, job_id: str, short: dict) -> dict:
@@ -482,14 +564,12 @@ class JobStore:
 
     def list_jobs(self) -> list[dict]:
         with self._lock:
-            done = [
-                state
-                for state in self._jobs.values()
-                if state.status == "done"
-                and any(not short.get("deleted") for short in state.shorts)
+            jobs = [
+                state for state in self._jobs.values()
+                if not state.shorts or any(not short.get("deleted") for short in state.shorts)
             ]
-            done.sort(key=lambda state: state.created_at, reverse=True)
-            return [self._public_job(state) for state in done]
+            jobs.sort(key=lambda state: state.created_at, reverse=True)
+            return [self._public_job(state) for state in jobs]
 
     def cancel_job(self, job_id: str) -> bool:
         with self._lock:
@@ -502,10 +582,11 @@ class JobStore:
                 state.cancel_event.set()
                 state.status = "cancelled"
                 state.error = None
+                state.eta_sec = 0
+                state.shorts.clear()
+                self._persist(state)
         if running and thread is not None and thread is not threading.current_thread():
             thread.join(timeout=_CANCEL_JOIN_TIMEOUT)
-        if running and (thread is None or not thread.is_alive()):
-            self._remove_owned_dir(state.work_dir)
         return True
 
     def delete_short(self, job_id: str, short_id: str) -> bool:
@@ -535,21 +616,18 @@ class JobStore:
 
     def delete_job(self, job_id: str) -> bool:
         with self._lock:
-            state = self._jobs.get(job_id)
+            # Detach before releasing the lock so a retry cannot race deletion.
+            state = self._jobs.pop(job_id, None)
             if state is None:
                 return False
             thread = state.thread
-            running = state.status in ("queued", "running")
-            if running:
+            if thread is not None:
                 state.cancel_event.set()
-                state.status = "cancelled"
-                state.error = None
-        if running and thread is not None and thread is not threading.current_thread():
-            thread.join(timeout=_CANCEL_JOIN_TIMEOUT)
-        if not running or thread is None or not thread.is_alive():
+        if thread is None:
             self._remove_owned_dir(state.work_dir)
-        with self._lock:
-            self._jobs.pop(job_id, None)
+        elif thread is not threading.current_thread():
+            # If cancellation takes longer, the worker owns deferred cleanup.
+            thread.join(timeout=_CANCEL_JOIN_TIMEOUT)
         return True
 
     def update_caption_style(
@@ -583,9 +661,8 @@ class JobStore:
             )
             if short is None:
                 raise KeyError(short_id)
-            source_path = Path(state.source_path)
-            if not source_path.is_file():
-                raise FileNotFoundError("Source video is no longer available")
+            self._check_source(state)
+            source_path = state.source_path
             plan_path = state.work_dir / f"{short_id}.render.json"
             if not plan_path.is_file():
                 raise FileNotFoundError("Render plan is not available")
@@ -671,9 +748,8 @@ class JobStore:
                 if not out_path.is_file():
                     raise FileNotFoundError("Short file not found")
                 return out_path, file_name
-            source_path = Path(state.source_path)
-            if not source_path.is_file():
-                raise FileNotFoundError("Source video is no longer available")
+            self._check_source(state)
+            source_path = state.source_path
             plan_path = state.work_dir / f"{short_id}.render.json"
             if not plan_path.is_file():
                 raise FileNotFoundError("Render plan is not available")

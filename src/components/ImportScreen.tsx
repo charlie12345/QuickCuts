@@ -6,7 +6,7 @@ import type { EditorSettings, PastJob, SourceVideo } from '../types';
 import { CountControl } from './CountControl';
 import { DropZone } from './DropZone';
 import { LengthPicker } from './LengthPicker';
-import { RecentJobs } from './RecentJobs';
+import { RecentJobs, type RecentJobsProps } from './RecentJobs';
 import { StylePicker } from './StylePicker';
 import '../styles/import.css';
 
@@ -28,6 +28,7 @@ export interface ImportScreenProps {
   recentJobs?: PastJob[];
   onOpenJob?: (job: PastJob) => void;
   onDeleteJob?: (job: PastJob) => void;
+  onJobAction?: RecentJobsProps['onJobAction'];
 }
 
 export function ImportScreen({
@@ -48,6 +49,7 @@ export function ImportScreen({
   recentJobs = [],
   onOpenJob,
   onDeleteJob,
+  onJobAction,
 }: ImportScreenProps) {
   const bounds = source ? getShortCountBounds(source.durationSec, settings.lengthSec) : null;
   const canStart = Boolean(source && bounds?.canMake);
@@ -90,8 +92,13 @@ export function ImportScreen({
         </div>
       ) : null}
 
-      {recentJobs.length > 0 && onOpenJob && onDeleteJob ? (
-        <RecentJobs jobs={recentJobs} onOpen={onOpenJob} onDelete={onDeleteJob} />
+      {onOpenJob && onDeleteJob ? (
+        <RecentJobs
+          jobs={recentJobs}
+          onOpen={onOpenJob}
+          onDelete={onDeleteJob}
+          onJobAction={onJobAction}
+        />
       ) : null}
 
       <section className="panel import-panel">

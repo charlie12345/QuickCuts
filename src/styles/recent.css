@@ -1,62 +1,55 @@
-.recent-panel {
-  padding: 18px;
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
+.recent-panel .section-hint,
+.recent-empty,
+.recent-sub,
+.recent-progress {
+  color: var(--muted);
+  font-size: 12px;
 }
 
-.recent-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
-  gap: 12px;
-}
-
-.recent-card {
-  position: relative;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--border);
-  background: var(--card);
-  transition: border-color 140ms ease, transform 140ms ease;
-}
-
-.recent-card:hover {
-  border-color: var(--lime);
-  transform: translateY(-1px);
-}
-
-.recent-card-open {
-  width: 100%;
+.recent-empty {
   display: flex;
   align-items: center;
-  gap: 12px;
-  padding: 12px 40px 12px 12px;
-  border: none;
-  background: transparent;
-  text-align: left;
-  border-radius: var(--radius-md);
+  gap: 10px;
 }
 
-.recent-thumbs {
-  display: flex;
-  gap: 3px;
+.recent-empty svg {
   flex-shrink: 0;
 }
 
-.recent-thumb {
-  position: relative;
-  width: 34px;
-  height: 58px;
-  border-radius: 6px;
-  overflow: hidden;
-  border: 1px solid rgba(255, 255, 255, 0.12);
+.recent-list {
+  display: grid;
+  gap: 8px;
+  max-height: 360px;
+  overflow-y: auto;
 }
 
-.recent-thumb-text {
-  position: absolute;
-  left: 3px;
-  right: 3px;
-  bottom: 4px;
-  font-size: 5.5px;
+.recent-card {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 14px;
+  padding: 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--card);
+}
+
+.recent-thumb {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  width: 36px;
+  height: 60px;
+  padding: 4px;
+  border-radius: 6px;
+  border: 1px solid var(--border-strong);
+  background: var(--panel);
+  color: var(--muted);
+}
+
+.recent-thumb span {
+  align-self: flex-end;
+  font-size: 6px;
   line-height: 1.15;
   font-weight: 800;
   color: #fff;
@@ -68,59 +61,92 @@
   text-shadow: 0 1px 2px rgba(0, 0, 0, 0.8);
 }
 
-.recent-meta {
-  min-width: 0;
-  flex: 1;
+.recent-heading,
+.recent-actions,
+.recent-progress {
   display: flex;
-  flex-direction: column;
-  gap: 3px;
+  align-items: center;
+  gap: 8px;
 }
 
-.recent-name {
-  font-size: 13.5px;
-  font-weight: 700;
+.recent-name,
+.recent-first {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.recent-sub {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font-size: 11.5px;
-  color: var(--muted);
+  font-size: 13px;
 }
 
 .recent-first {
-  font-size: 11.5px;
-  color: var(--faint);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  color: var(--muted);
+  font-size: 12px;
 }
 
-.recent-open-icon {
-  color: var(--faint);
-  flex-shrink: 0;
+.recent-status {
+  padding: 2px 8px;
+  font-size: 11px;
+  font-weight: 650;
+  border-radius: 999px;
+  color: var(--muted);
+  background: color-mix(in srgb, currentColor 10%, transparent);
 }
 
-.recent-card:hover .recent-open-icon {
+.recent-status.is-queued {
+  color: var(--amber);
+}
+
+.recent-status.is-running {
+  color: #b6a5ff;
+}
+
+.recent-status.is-done,
+.recent-open.btn {
   color: var(--lime);
 }
 
-.recent-delete {
-  position: absolute;
-  top: 8px;
-  right: 8px;
+.recent-status.is-error,
+.recent-error {
+  color: var(--danger);
+}
+
+.recent-error {
+  margin-top: 4px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.recent-progress {
+  max-width: 480px;
+  margin-top: 6px;
+  flex-wrap: wrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.recent-progress .progress-track {
+  min-width: 64px;
+}
+
+.recent-progress strong {
+  color: var(--text);
+}
+
+@media (max-width: 600px) {
+  .recent-card {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+  }
+
+  .recent-thumb {
+    display: none;
+  }
+
+  .recent-actions {
+    justify-content: flex-end;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .recent-card {
-    transition: none;
-  }
-
-  .recent-card:hover {
-    transform: none;
+  .recent-progress .progress-track.is-indeterminate .progress-fill {
+    animation: none;
   }
 }

@@ -413,6 +413,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="Job not found")
         return {"ok": True}
 
+    @app.post("/api/jobs/{job_id}/retry", status_code=202)
+    def retry_job(job_id: str) -> dict:
+        try:
+            store.retry_job(job_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Job not found") from exc
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {"jobId": job_id}
+
     @app.get("/api/jobs/{job_id}/shorts/{short_id}/file")
     def get_short_file(job_id: str, short_id: str) -> FileResponse:
         path = store.short_file(job_id, short_id)
