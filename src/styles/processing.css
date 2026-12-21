@@ -209,6 +209,7 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .processing-progress .progress-track.is-indeterminate .progress-fill,
   .stage-pulse {
     animation: none;
   }

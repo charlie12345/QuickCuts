@@ -9,6 +9,15 @@ user or runtime environment, and their own upstream licenses and terms apply.
 This disclosure is informational and is not legal clearance. Review the exact
 upstream version and license before redistributing any optional component.
 
+## YouTube URL import
+
+The backend invokes a separately installed [yt-dlp](https://github.com/yt-dlp/yt-dlp)
+executable, using [yt-dlp-ejs](https://github.com/yt-dlp/ejs) and
+[Node.js](https://nodejs.org/) for JavaScript challenges and FFmpeg for merging
+streams. Check the license and third-party notices for the distribution you
+install. These tools are not included in QuickCuts. Preview and download send
+the video ID to YouTube from the backend; no browser cookies are supplied.
+
 ## FFmpeg and FFprobe
 
 QuickCuts can use a system FFmpeg/FFprobe or download a pinned archive from

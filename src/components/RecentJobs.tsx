@@ -25,8 +25,9 @@ function formatWhen(iso: string): string {
 }
 
 function JobProgress({ job }: { job: PastJob }) {
-  const { percent, etaSec } = job.progress ?? {};
-  const value = percent == null ? null : Math.min(100, Math.max(0, Math.round(percent)));
+  const { percent, etaSec, detail } = job.progress ?? {};
+  const indeterminate = !percent && (job.status === 'queued' || detail?.phase === 'downloading');
+  const value = percent == null || indeterminate ? null : Math.min(100, Math.max(0, Math.round(percent)));
   return (
     <div className="recent-progress">
       <div
@@ -52,6 +53,7 @@ function JobRow({ job, onOpen, onDelete, onJobAction }: JobRowProps) {
   const [actionError, setActionError] = useState('');
   const active = job.status === 'queued' || job.status === 'running';
   const completed = job.status === 'done';
+  const downloading = job.status === 'running' && job.progress?.detail?.phase === 'downloading';
   const first = completed ? job.shorts[0] : undefined;
   const when = formatWhen(job.createdAt);
   const action = active ? 'Cancel' : 'Retry';
@@ -77,7 +79,9 @@ function JobRow({ job, onOpen, onDelete, onJobAction }: JobRowProps) {
       <div className="recent-meta">
         <div className="recent-heading">
           <h3 className="recent-name" title={job.sourceName}>{job.sourceName}</h3>
-          <span className={`recent-status is-${job.status}`}>{statusLabels[job.status]}</span>
+          <span className={`recent-status is-${job.status}`}>
+            {downloading ? 'Downloading' : statusLabels[job.status]}
+          </span>
         </div>
         <p className="recent-sub">
           {completed && `${job.shorts.length} ${job.shorts.length === 1 ? 'clip' : 'clips'} · `}

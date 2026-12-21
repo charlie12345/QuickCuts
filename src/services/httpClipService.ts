@@ -1,23 +1,24 @@
 import { API_BASE, apiFetch, withAuthToken } from './api';
 import type { ClipService } from './clipService';
 import { DEFAULT_SETTINGS } from '../lib/storage';
-import type { CaptionStyleId, CaptionStyleSettings, EditorSettings, PastJob, ProcessProgress, ProcessRequest, Short } from '../types';
+import type { CaptionStyleId, CaptionStyleSettings, EditorSettings, PastJob, ProcessProgress, ProcessRequest, Short, SourceVideo } from '../types';
 
 const POLL_MS = 500;
 
-interface BackendProgress {
-  percent?: number;
-  stageIndex?: number;
-  foundCount?: number;
-  etaSec?: number;
-  detail?: {
-    transcriptionBackend?: string;
-    transcriptionDevice?: string;
-    transcriptionFallback?: string | null;
-    encoder?: string;
-    encoderDevice?: string | null;
-    encoderFallback?: string | null;
-  };
+export async function previewYouTube(url: string, signal: AbortSignal): Promise<SourceVideo> {
+  const response = await apiFetch('/youtube/preview', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url }),
+    signal,
+  });
+  const data = await response.json().catch(() => null);
+  if (!response.ok && typeof data?.detail === 'string') throw new Error(data.detail);
+  if (!response.ok || typeof data?.id !== 'string' || typeof data.title !== 'string'
+    || !Number.isFinite(data.durationSec) || data.durationSec <= 0) {
+    throw new Error('Could not preview this video. Check the YouTube URL and try again.');
+  }
+  return { id: `youtube-${data.id}`, name: data.title, durationSec: data.durationSec, youtubeUrl: url };
 }
 
 interface BackendShort extends Omit<Short, 'videoUrl' | 'source' | 'jobId'> {
@@ -30,7 +31,7 @@ interface BackendJob {
   createdAt?: string;
   settings?: Partial<EditorSettings>;
   status?: PastJob['status'];
-  progress?: BackendProgress;
+  progress?: Partial<ProcessProgress>;
   shorts?: BackendShort[];
   error?: string;
 }
@@ -204,7 +205,6 @@ export class HttpClipService implements ClipService {
     onProgress: (progress: ProcessProgress) => void,
     signal?: AbortSignal,
   ): Promise<Short[]> {
-    if (!request.file) throw new Error('No video file provided');
     if (signal?.aborted) throw abortError('Processing cancelled');
     this.lastJobId = null;
 
@@ -219,7 +219,10 @@ export class HttpClipService implements ClipService {
 
     try {
       const form = new FormData();
-      form.append('file', request.file);
+      const { file, youtubeUrl } = request.source;
+      if (youtubeUrl) form.append('youtubeUrl', youtubeUrl);
+      else if (file) form.append('file', file);
+      else throw new Error('Choose a video file or a YouTube URL.');
       form.append(
         'settings',
         JSON.stringify({
@@ -268,7 +271,7 @@ export class HttpClipService implements ClipService {
             stageIndex: mapStageIndex(progress.stageIndex),
             foundCount: typeof progress.foundCount === 'number' ? progress.foundCount : 0,
             etaSec: typeof progress.etaSec === 'number' ? progress.etaSec : 0,
-      detail: progress.detail,
+            detail: job.status === 'queued' ? { phase: 'queued' } : progress.detail,
           });
         }
 

@@ -12,16 +12,13 @@ import '../styles/import.css';
 
 export interface ImportScreenProps {
   source: SourceVideo | null;
-  fileError: string | null;
+  onSourceChange: (source: SourceVideo | null) => void;
   settings: EditorSettings;
   enginesReady: boolean;
   missingEngineNames: string[];
   smartFraming: boolean;
   onSmartFramingChange: (value: boolean) => void;
   backendReachable?: boolean;
-  onFile: (file: File) => void;
-  onDemo: () => void;
-  onClearSource: () => void;
   onSettingsChange: (patch: Partial<EditorSettings>) => void;
   onStart: () => void;
   onOpenEngines: () => void;
@@ -33,16 +30,13 @@ export interface ImportScreenProps {
 
 export function ImportScreen({
   source,
-  fileError,
+  onSourceChange,
   settings,
   enginesReady,
   missingEngineNames,
   smartFraming,
   onSmartFramingChange,
   backendReachable,
-  onFile,
-  onDemo,
-  onClearSource,
   onSettingsChange,
   onStart,
   onOpenEngines,
@@ -63,7 +57,7 @@ export function ImportScreen({
           AI clip finder for short-form
         </span>
         <h1 className="hero-title">
-          Drop a video. <span className="hero-accent">Get shorts.</span>
+          Add a video. <span className="hero-accent">Get shorts.</span>
         </h1>
         <p className="hero-sub">We find the moments worth clipping.</p>
       </section>
@@ -102,7 +96,7 @@ export function ImportScreen({
       ) : null}
 
       <section className="panel import-panel">
-        <DropZone source={source} error={fileError} onFile={onFile} onDemo={onDemo} onClear={onClearSource} />
+        <DropZone source={source} onSourceChange={onSourceChange} backendReachable={backendReachable} />
       </section>
 
       <section className="panel import-panel">

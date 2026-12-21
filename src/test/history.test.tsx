@@ -1,6 +1,6 @@
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '../App';
 import { RecentJobs } from '../components/RecentJobs';
 import type { ClipService } from '../services/clipService';
@@ -46,7 +46,65 @@ beforeEach(() => {
   localStorage.clear();
 });
 
+afterEach(() => vi.unstubAllGlobals());
+
 describe('Jobs history', () => {
+  it('previews a YouTube link and keeps the download in Jobs after leaving processing', async () => {
+    const user = userEvent.setup();
+    const url = 'https://youtu.be/abc123_DEF0?t=30';
+    const title = 'Interview with a sound designer';
+    const job = {
+      id: 'from-link', sourceName: title, status: 'running',
+      progress: { percent: 0, detail: { phase: 'downloading' } },
+    };
+    let created = false;
+    const fetchMock = vi.fn(async (path: RequestInfo | URL, init?: RequestInit) => {
+      if (path === '/api/cpu-runtime') return Response.json({ ready: true });
+      if (path === '/api/youtube/preview') {
+        return Response.json(init?.body === JSON.stringify({ url })
+          ? { id: 'abc123_DEF0', title, durationSec: 2520 }
+          : { id: 'abc123_DEF1', title: 'Teaser', durationSec: 15 });
+      }
+      if (path === '/api/jobs' && init?.method === 'POST') {
+        created = true;
+        return Response.json({ jobId: job.id }, { status: 202 });
+      }
+      if (path === '/api/jobs/from-link') return Response.json(job);
+      if (path === '/api/jobs') return Response.json({ jobs: created ? [job] : [] });
+      throw new Error(`Unexpected request: ${path}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    render(<App engineService={installedEngines} backendStatus={{ reachable: true }} />);
+    await user.click(screen.getByRole('textbox', { name: 'YouTube URL' }));
+    await user.paste('https://youtu.be/abc123_DEF1');
+    await user.keyboard('{Enter}');
+    expect(await screen.findByText('Teaser')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Find my shorts' })).toBeDisabled();
+    await user.click(screen.getByRole('button', { name: 'Replace' }));
+    expect(screen.getByRole('textbox', { name: 'YouTube URL' })).toHaveValue('');
+    await user.click(screen.getByRole('textbox', { name: 'YouTube URL' }));
+    await user.paste(`  ${url}  `);
+    await user.click(screen.getByRole('button', { name: 'Preview video' }));
+    expect(await screen.findByText(title)).toBeInTheDocument();
+    expect(screen.getByText('YouTube · 42:00')).toBeInTheDocument();
+    expect(screen.getByText(/Auto picked 6 shorts/)).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledWith('/api/youtube/preview', expect.objectContaining({
+      method: 'POST', body: JSON.stringify({ url }),
+    }));
+    expect(created).toBe(false);
+    await user.click(screen.getByRole('button', { name: 'Find my shorts' }));
+    await screen.findByRole('heading', { name: 'Downloading from YouTube' }, { timeout: 3000 });
+    expect(screen.getByRole('progressbar')).not.toHaveAttribute('aria-valuenow');
+    const form = fetchMock.mock.calls.find(([path, init]) => path === '/api/jobs' && init?.method === 'POST')?.[1]?.body as FormData;
+    expect(form.get('youtubeUrl')).toBe(url);
+    expect(form.has('file')).toBe(false);
+    await user.click(screen.getByRole('button', { name: 'Run in background' }));
+    expect(await screen.findByText('Downloading')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: `Cancel job ${title}` })).toBeEnabled();
+    expect(screen.getByRole('textbox', { name: 'YouTube URL' })).toHaveValue('');
+    expect(fetchMock.mock.calls.some(([path]) => String(path).endsWith('/cancel'))).toBe(false);
+  });
+
   it('opens a completed job in results', async () => {
     const clipService: ClipService = {
       process: vi.fn(async () => []),

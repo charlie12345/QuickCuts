@@ -21,7 +21,7 @@ from fastapi.staticfiles import StaticFiles
 from . import __version__, cpu_runtime, desktop_entry, engines, gpu_setup, hardware
 from .transcription import get_backend_status
 from .config import Settings
-from . import config, legacy_migration, storage, user_settings
+from . import config, legacy_migration, storage, user_settings, youtube
 from .jobs import JobStore
 
 ALLOWED_ORIGINS = [
@@ -370,9 +370,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         cpu_runtime.cancel_cpu_runtime_install(settings)
         return cpu_runtime.cpu_runtime_status(settings)
 
+    @app.post("/api/youtube/preview")
+    def preview_youtube(url: str = Body(..., embed=True)) -> dict:
+        try:
+            return youtube.preview(url)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
     @app.post("/api/jobs", status_code=202)
     def create_job(
-        file: UploadFile = File(...),
+        file: UploadFile | None = File(None),
+        youtube_url: str | None = Form(None, alias="youtubeUrl"),
         settings_json: str = Form(..., alias="settings"),
     ) -> dict:
         try:
@@ -391,9 +401,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 raise HTTPException(
                     status_code=400, detail="lengthSec must be 30, 60, or 90"
                 )
-        job_id = store.create_job(
-            file.file, file.filename or "upload.mp4", payload
-        )
+        if (file is None) == (youtube_url is None):
+            raise HTTPException(status_code=400, detail="Provide either a file or a YouTube link")
+        if file is not None:
+            job_id = store.create_job(file.file, file.filename or "upload.mp4", payload)
+        else:
+            try:
+                video_id = youtube.parse_video_id(youtube_url or "")
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            job_id = store.create_job(None, f"YouTube {video_id}.mkv", payload, youtube_id=video_id)
         return {"jobId": job_id}
 
     @app.get("/api/jobs")

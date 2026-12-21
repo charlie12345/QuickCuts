@@ -120,6 +120,8 @@ These are downloaded, discovered, or installed separately at runtime and are
 not part of the production package. See
 [`licenses/OPTIONAL_ENGINES.md`](licenses/OPTIONAL_ENGINES.md).
 
+- YouTube URL import: `yt-dlp[default]` (including yt-dlp-ejs), Node.js 22+
+  and FFmpeg on the backend's `PATH`.
 - FFmpeg and FFprobe (third-party FFmpeg-Builds managed upstream build,
   including its native libraries and codecs such as libav*, libswscale,
   libswresample, x264, and x265).

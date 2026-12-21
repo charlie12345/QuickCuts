@@ -14,13 +14,14 @@ export type ShortLength = 30 | 60 | 90;
 export type CountMode = 'auto' | 'custom';
 export type Step = 'import' | 'processing' | 'results';
 
-export interface SourceVideo {
+export type SourceVideo = {
   id: string;
   name: string;
   durationSec: number;
-  sizeBytes: number;
-  objectUrl?: string;
-}
+} & (
+  | { sizeBytes: number; file?: File; youtubeUrl?: never }
+  | { youtubeUrl: string; file?: never; sizeBytes?: never }
+);
 
 export interface EditorSettings {
   styleId: CaptionStyleId;
@@ -96,7 +97,7 @@ export interface CaptionStyle {
 export interface PastJob {
   id: string;
   status: 'queued' | 'running' | 'done' | 'error' | 'cancelled';
-  progress?: { percent?: number; etaSec?: number | null };
+  progress?: { percent?: number; etaSec?: number | null; detail?: ProcessProgressDetail };
   error?: string;
   sourceName: string;
   createdAt: string;
@@ -108,7 +109,6 @@ export interface ProcessRequest {
   source: SourceVideo;
   settings: EditorSettings;
   count: number;
-  file?: File;
   sourceKind?: 'demo' | 'real';
   onUploaded?: () => void;
 }
@@ -120,6 +120,7 @@ export interface BackendStatus {
 }
 
 export interface ProcessProgressDetail {
+  phase?: 'preparing' | 'queued' | 'downloading';
   transcriptionBackend?: string;
   transcriptionDevice?: string;
   transcriptionFallback?: string | null;

@@ -1,6 +1,7 @@
-export function readVideoDuration(objectUrl: string, timeoutMs = 8000): Promise<number> {
+export function readVideoDuration(file: File, timeoutMs = 8000): Promise<number> {
   return new Promise((resolve, reject) => {
     const video = document.createElement('video');
+    const objectUrl = URL.createObjectURL(file);
     video.preload = 'metadata';
     video.muted = true;
 
@@ -12,6 +13,7 @@ export function readVideoDuration(objectUrl: string, timeoutMs = 8000): Promise<
       video.removeEventListener('loadedmetadata', onLoaded);
       video.removeEventListener('error', onError);
       video.removeAttribute('src');
+      URL.revokeObjectURL(objectUrl);
       video.load();
     };
 

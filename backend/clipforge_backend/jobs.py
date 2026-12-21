@@ -30,6 +30,7 @@ class _JobState:
     source_path: Path
     payload: dict
     source_name: str = "upload.mp4"
+    youtube_id: str | None = None
     created_at: float = field(default_factory=time.time)
     status: str = "queued"
     percent: int = 0
@@ -56,11 +57,15 @@ _OWNER_SCHEMA_VERSION = 1
 _EXT_RE = re.compile(r"^\.[A-Za-z0-9]{1,8}$")
 
 
-def _safe_ext(filename: str) -> str:
+def _valid_youtube_id(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{11}", value) is not None
+
+
+def _source_path(work_dir: Path, filename: str, youtube_id: str | None) -> Path:
+    if youtube_id is not None:
+        return work_dir / "source.mkv"
     ext = Path(filename or "").suffix
-    if _EXT_RE.match(ext):
-        return ext.lower()
-    return ".mp4"
+    return work_dir / ("source" + (ext.lower() if _EXT_RE.fullmatch(ext) else ".mp4"))
 
 
 def _iso_time(epoch: float) -> str:
@@ -166,6 +171,8 @@ class JobStore:
             ],
             "error": state.error,
         }
+        if state.youtube_id is not None:
+            meta["youtubeId"] = state.youtube_id
         path = self._meta_path(state.work_dir)
         tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
         try:
@@ -199,6 +206,9 @@ class JobStore:
         if not isinstance(job_id, str) or job_id != work_dir.name:
             return None
         source_name = meta.get("sourceName")
+        youtube_id = meta.get("youtubeId")
+        if youtube_id is not None and not _valid_youtube_id(youtube_id):
+            return None
         payload = meta.get("settings")
         # Legacy completed projects can still be viewed without upload settings.
         # Never adopt an incomplete, unrelated directory for retry.
@@ -246,13 +256,14 @@ class JobStore:
         detail = progress.get("detail")
         error = meta.get("error")
         # Never guess from source.*: e.g. source.wav may be extracted audio.
-        source_path = work_dir / f"source{_safe_ext(source_name)}"
+        source_path = _source_path(work_dir, source_name, youtube_id)
         return _JobState(
             id=job_id,
             work_dir=work_dir,
             source_path=source_path,
             payload=payload,
             source_name=source_name,
+            youtube_id=youtube_id,
             created_at=float(created_at),
             status=status,
             percent=100 if status == "done" else progress.get("percent", 0),
@@ -299,6 +310,7 @@ class JobStore:
                 if state is not None:
                     if state.status in ("queued", "running"):
                         state.status = "error"
+                        state.detail.pop("phase", None)
                         state.error = "Processing was interrupted. Retry to start again."
                         self._persist(state)
                     _remove_intermediate_audio(state)
@@ -318,19 +330,29 @@ class JobStore:
                 pass
 
     def create_job(
-        self, upload: BinaryIO, filename: str, settings_payload: dict
+        self,
+        upload: BinaryIO | None,
+        filename: str,
+        settings_payload: dict,
+        *,
+        youtube_id: str | None = None,
     ) -> str:
+        if (upload is None) == (youtube_id is None):
+            raise ValueError("Provide either an upload or a YouTube video.")
+        if youtube_id is not None and not _valid_youtube_id(youtube_id):
+            raise ValueError("Invalid YouTube video ID.")
         job_id = uuid.uuid4().hex[:12]
         root = Path(self.settings.work_dir)
         work_dir = root / job_id
         if root.is_symlink() or work_dir.is_symlink() or not _is_within(work_dir, root):
             raise OSError("Invalid job directory")
         work_dir.mkdir(parents=True, exist_ok=False)
-        source_path = work_dir / f"source{_safe_ext(filename)}"
+        source_path = _source_path(work_dir, filename, youtube_id)
         try:
             _write_owner_marker(work_dir, job_id)
-            with source_path.open("xb") as out:
-                shutil.copyfileobj(upload, out)
+            if upload is not None:
+                with source_path.open("xb") as out:
+                    shutil.copyfileobj(upload, out)
         except Exception:
             self._remove_owned_dir(work_dir)
             raise
@@ -341,6 +363,7 @@ class JobStore:
             source_path=source_path,
             payload=dict(settings_payload or {}),
             source_name=filename or "upload.mp4",
+            youtube_id=youtube_id,
         )
         with self._lock:
             self._enqueue(state)
@@ -365,18 +388,18 @@ class JobStore:
             state.error = str(exc)
             self._persist(state)
 
-    def _check_source(self, state: _JobState) -> None:
+    def _check_source(self, state: _JobState, *, allow_missing: bool = False) -> None:
         root = Path(self.settings.work_dir)
         if (
             root.is_symlink()
             or _safe_child(root, state.id) != state.work_dir
             or _safe_child(state.work_dir, state.source_path.name) != state.source_path
-            or not state.source_path.is_file()
+            or (not allow_missing and not state.source_path.is_file())
         ):
             raise FileNotFoundError("Source video is no longer available")
 
-    def _check_attempt_files(self, state: _JobState) -> None:
-        self._check_source(state)
+    def _check_attempt_files(self, state: _JobState, *, downloaded: bool = False) -> None:
+        self._check_source(state, allow_missing=state.youtube_id is not None and not downloaded)
         # The pipeline overwrites deterministic output names. A prior attempt
         # must not redirect those writes to another project or the upload.
         for path in state.work_dir.iterdir():
@@ -397,6 +420,7 @@ class JobStore:
                 work_dir=previous.work_dir,
                 source_path=previous.source_path,
                 source_name=previous.source_name,
+                youtube_id=previous.youtube_id,
                 payload=previous.payload,
                 created_at=previous.created_at,
             )
@@ -410,17 +434,38 @@ class JobStore:
                 if self._semaphore.acquire(timeout=_SLOT_POLL_SEC):
                     acquired = True
                     break
+            if not acquired:
+                return
+            # A queued job's files may have changed while waiting for a slot.
+            self._check_attempt_files(state)
+            # The downloader publishes source.mkv atomically, so retries can reuse it.
+            download_id = state.youtube_id
+            if download_id is not None and state.source_path.is_file():
+                download_id = None
             with self._lock:
                 if state.cancel_event.is_set():
                     return
                 state.status = "running"
                 state.started_at = time.monotonic()
+                if download_id is not None:
+                    state.detail["phase"] = "downloading"
                 self._persist(state)
+
+            if download_id is not None:
+                from . import youtube
+
+                youtube.download(download_id, state.source_path, state.cancel_event)
+                # Recheck output paths too: a download may take a long time.
+                self._check_attempt_files(state, downloaded=True)
+                with self._lock:
+                    if state.cancel_event.is_set():
+                        return
+                    state.detail.pop("phase", None)
+                    state.started_at = time.monotonic()
+                    self._persist(state)
 
             from . import pipeline
 
-            # A queued job's files may have changed while waiting for a slot.
-            self._check_attempt_files(state)
             pipeline.run_pipeline(
                 state.id,
                 state.source_path,
@@ -443,6 +488,7 @@ class JobStore:
                     _remove_intermediate_audio(state)
                     state.thread = None
                     state.eta_sec = 0
+                    state.detail.pop("phase", None)
                     if state.cancel_event.is_set():
                         state.status = "cancelled"
                         state.shorts.clear()
@@ -583,6 +629,7 @@ class JobStore:
                 state.status = "cancelled"
                 state.error = None
                 state.eta_sec = 0
+                state.detail.pop("phase", None)
                 state.shorts.clear()
                 self._persist(state)
         if running and thread is not None and thread is not threading.current_thread():

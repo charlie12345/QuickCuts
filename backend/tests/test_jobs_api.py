@@ -316,6 +316,145 @@ def test_failed_job_retry_reuses_upload_and_settings_once_after_restart(
     assert _wait_terminal(restarted, job_id)["error"] == "Second attempt failed"
 
 
+def _post_youtube_job(client: TestClient) -> str:
+    response = client.post(
+        "/api/jobs",
+        files={
+            "youtubeUrl": (None, "https://youtu.be/dQw4w9WgXcQ"),
+            "settings": (None, json.dumps({"lengthSec": 60, "smartFraming": False})),
+        },
+    )
+    assert response.status_code == 202
+    return response.json()["jobId"]
+
+
+def test_youtube_retry_after_restart_downloads_only_until_source_is_ready(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from clipforge_backend import pipeline, youtube
+
+    downloads = []
+    attempts = []
+
+    def download(video_id, destination, cancel_event):
+        downloads.append((video_id, destination))
+        if len(downloads) == 1:
+            raise RuntimeError("Download failed")
+        destination.write_bytes(b"downloaded video")
+
+    def run(job_id, source_path, payload, work_dir, settings, store, cancel):
+        progress = store.get_job(job_id)["progress"]
+        attempts.append((source_path.read_bytes(), payload, progress["detail"]))
+        if len(attempts) == 1:
+            raise RuntimeError("Transcription failed")
+
+    monkeypatch.setattr(youtube, "download", download)
+    monkeypatch.setattr(pipeline, "run_pipeline", run)
+    client = TestClient(create_app(settings))
+    job_id = _post_youtube_job(client)
+    failed = _wait_terminal(client, job_id)
+    assert failed["sourceName"] == "YouTube dQw4w9WgXcQ.mkv"
+    assert failed["error"] == "Download failed"
+    assert "phase" not in failed["progress"]["detail"]
+    assert not attempts
+
+    retry = f"/api/jobs/{job_id}/retry"
+    restarted = TestClient(create_app(settings))
+    assert restarted.post(retry).status_code == 202
+    assert _wait_terminal(restarted, job_id)["error"] == "Transcription failed"
+    source = settings.work_dir / job_id / "source.mkv"
+    assert source.read_bytes() == b"downloaded video"
+
+    restarted = TestClient(create_app(settings))
+    assert restarted.post(retry).status_code == 202
+    assert _wait_terminal(restarted, job_id)["status"] == "done"
+    assert downloads == [("dQw4w9WgXcQ", source)] * 2
+    assert attempts == [
+        (b"downloaded video", {"lengthSec": 60, "smartFraming": False}, {})
+    ] * 2
+
+
+def test_cancel_youtube_download_does_not_start_pipeline(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from clipforge_backend import pipeline, youtube
+
+    started = threading.Event()
+    stopped = threading.Event()
+    attempts = []
+
+    def download(video_id, destination, cancel_event):
+        started.set()
+        if cancel_event.wait(timeout=5):
+            stopped.set()
+            raise CancelledError("cancelled")
+
+    monkeypatch.setattr(youtube, "download", download)
+    monkeypatch.setattr(pipeline, "run_pipeline", lambda *args: attempts.append(args))
+    client = TestClient(create_app(settings))
+    job_id = _post_youtube_job(client)
+    url = f"/api/jobs/{job_id}"
+    try:
+        assert started.wait(timeout=2)
+        job = client.get(url).json()
+        assert job["status"] == "running"
+        assert job["progress"]["detail"]["phase"] == "downloading"
+    finally:
+        assert client.post(f"{url}/cancel").status_code == 200
+    assert stopped.is_set()
+    assert not attempts
+    cancelled = TestClient(create_app(settings)).get(url).json()
+    assert cancelled["status"] == "cancelled"
+    assert "phase" not in cancelled["progress"]["detail"]
+
+
+def test_interrupted_youtube_download_requires_explicit_retry_and_safe_destination(
+    settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from clipforge_backend import pipeline, youtube
+
+    job = settings.work_dir / "interrupted"
+    job.mkdir()
+    meta = {
+        "id": job.name,
+        "status": "running",
+        "youtubeId": "dQw4w9WgXcQ",
+        "sourceName": "YouTube dQw4w9WgXcQ.mkv",
+        "settings": {"lengthSec": 30},
+        "progress": {"detail": {"phase": "downloading"}},
+    }
+    (job / "job.json").write_text(json.dumps(meta), encoding="utf-8")
+    outside = tmp_path / "private.mkv"
+    outside.write_bytes(b"private")
+    source = job / "source.mkv"
+    source.symlink_to(outside)
+    downloads = []
+    attempts = []
+
+    def download(video_id, destination, cancel_event):
+        downloads.append(video_id)
+        destination.write_bytes(b"complete")
+
+    def run(job_id, source_path, *args):
+        attempts.append(source_path.read_bytes())
+
+    monkeypatch.setattr(youtube, "download", download)
+    monkeypatch.setattr(pipeline, "run_pipeline", run)
+    client = TestClient(create_app(settings))
+    url = f"/api/jobs/{job.name}"
+    recovered = client.get(url).json()
+    assert recovered["status"] == "error"
+    assert "phase" not in recovered["progress"]["detail"]
+    assert client.post(f"{url}/retry").status_code == 409
+    assert not downloads and not attempts
+    assert outside.read_bytes() == b"private"
+    source.unlink()
+    assert client.post(f"{url}/retry").status_code == 202
+    assert _wait_terminal(client, job.name)["status"] == "done"
+    assert downloads == ["dQw4w9WgXcQ"]
+    assert attempts == [b"complete"]
+
+
 @pytest.mark.parametrize("status", ["queued", "running"])
 def test_restart_marks_interrupted_job_failed_until_explicit_retry(
     settings: Settings, status: str, monkeypatch: pytest.MonkeyPatch
